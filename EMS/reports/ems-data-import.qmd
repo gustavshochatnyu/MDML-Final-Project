@@ -1,0 +1,2301 @@
+---
+title: "EMS Data Import"
+format: html
+execute:
+  message: false
+  warning: true
+---
+
+## 1). Import selected fields from the 2025 EMS incident file
+
+All incidents and severity levels are retained so recent call activity can later be used to predict high-priority delays.
+
+```{r}
+library(data.table)
+
+data_path <- "../data/raw/EMS_Incident_Dispatch_Data_2025.csv"
+
+fields <- c(
+  "INCIDENT_ID",
+  "INCIDENT_DATETIME",
+  "INITIAL_CALL_TYPE",
+  "INITIAL_SEVERITY_LEVEL_CODE",
+  "COMMUNITYDISTRICT",
+  "BOROUGH",
+  "ZIPCODE",
+  "FIRST_ASSIGNMENT_DATETIME",
+  "FIRST_ACTIVATION_DATETIME",
+  "FIRST_ON_SCENE_DATETIME",
+  "DISPATCH_RESPONSE_SECONDS_QY",
+  "INCIDENT_RESPONSE_SECONDS_QY",
+  "INCIDENT_TRAVEL_TM_SECONDS_QY",
+  "VALID_DISPATCH_RSPNS_TIME_INDC",
+  "VALID_INCIDENT_RSPNS_TIME_INDC",
+  "HELD_INDICATOR",
+  "INCIDENT_DISPOSITION_CODE",
+  "REOPEN_INDICATOR",
+  "SPECIAL_EVENT_INDICATOR",
+  "STANDBY_INDICATOR",
+  "TRANSFER_INDICATOR"
+)
+
+# Preserve identifiers and geographic codes as text.
+ems <- fread(
+  data_path,
+  select = fields,
+  colClasses = list(
+    character = c(
+      "INCIDENT_ID", "COMMUNITYDISTRICT", "ZIPCODE",
+      "INCIDENT_DISPOSITION_CODE"
+    )
+  ),
+  na.strings = c("", "NA")
+)
+
+# Parse local incident times, retaining missing values.
+datetime_fields <- c(
+  "INCIDENT_DATETIME",
+  "FIRST_ASSIGNMENT_DATETIME",
+  "FIRST_ACTIVATION_DATETIME",
+  "FIRST_ON_SCENE_DATETIME"
+)
+
+ems[, (datetime_fields) := lapply(
+  .SD,
+  as.POSIXct,
+  format = "%m/%d/%Y %I:%M:%S %p",
+  tz = "America/New_York"
+), .SDcols = datetime_fields]
+
+dim(ems)
+head(ems)
+```
+
+## 2). Check date coverage, incident IDs, missing values, and community district codes
+
+```{r}
+# Check overall date coverage and missing incident timestamps.
+ems[, .(
+  records = .N,
+  earliest_incident = min(INCIDENT_DATETIME, na.rm = TRUE),
+  latest_incident = max(INCIDENT_DATETIME, na.rm = TRUE),
+  missing_incident_datetime = sum(is.na(INCIDENT_DATETIME))
+)]
+
+# Check monthly coverage, including months with no records.
+months_2025 <- data.table(month = sprintf("2025-%02d", 1:12))
+monthly_counts <- ems[!is.na(INCIDENT_DATETIME), .N,
+  by = .(month = format(INCIDENT_DATETIME, "%Y-%m"))]
+monthly_coverage <- merge(months_2025, monthly_counts, by = "month", all = TRUE)
+monthly_coverage[is.na(N), N := 0L]
+monthly_coverage[order(month)]
+
+# Count missing IDs and repeated IDs among records with an ID.
+ems[, .(
+  missing_incident_id = sum(is.na(INCIDENT_ID)),
+  unique_incident_ids = uniqueN(INCIDENT_ID, na.rm = TRUE),
+  duplicate_id_rows = sum(duplicated(INCIDENT_ID[!is.na(INCIDENT_ID)]))
+)]
+
+# Show any repeated IDs for further review.
+ems[!is.na(INCIDENT_ID), .N, by = INCIDENT_ID][N > 1L][order(-N)]
+
+# Summarize missingness across the imported fields.
+missingness <- data.table(
+  field = names(ems),
+  missing_records = vapply(ems, function(x) sum(is.na(x)), integer(1))
+)
+missingness[, missing_percent := round(100 * missing_records / nrow(ems), 2)]
+missingness[order(-missing_records, field)]
+
+# Inspect district codes and their borough assignments, including missing codes.
+district_counts <- ems[, .N, by = .(COMMUNITYDISTRICT, BOROUGH)]
+district_counts[order(COMMUNITYDISTRICT, BOROUGH)]
+
+# Flag codes that need review based on their format and borough prefix.
+borough_prefixes <- c(
+  MANHATTAN = "1", BRONX = "2", BROOKLYN = "3",
+  QUEENS = "4", "RICHMOND / STATEN ISLAND" = "5", "STATEN ISLAND" = "5"
+)
+district_review <- copy(district_counts)
+district_review[, expected_prefix := unname(borough_prefixes[toupper(BOROUGH)])]
+district_review[, code_has_expected_format :=
+  !is.na(COMMUNITYDISTRICT) & grepl("^[1-5][0-9]{2}$", COMMUNITYDISTRICT)]
+district_review[, prefix_matches_borough :=
+  substr(COMMUNITYDISTRICT, 1, 1) == expected_prefix]
+district_review[
+  !code_has_expected_format | is.na(prefix_matches_borough) | !prefix_matches_borough
+][order(-N)]
+```
+
+(District checks flag records for review. District codes should also be matched to the published boundary file before geographic joins. Records are retained at this stage.)
+
+The dataset contains 1,612,270 incidents covering all 365 days of 2025. Incident IDs are complete and unique, and no incident creation timestamps are missing.
+
+Response time is missing for 102,080 incidents (6.3%). Community district is missing for 16,119 incidents (1.0%), and 2,075 records (0.13%) have district codes that disagree with their recorded borough. These records need further review before deciding on exclusions.
+
+The response-time fields imported as text because some values contain commas. They need to be converted to numbers before analysis. District codes also need to be matched against the boundary file to distinguish ordinary community districts from special areas.
+
+
+## Check response-time validity and distributions
+
+```{r}
+# Convert duration fields to numbers, removing thousands separators.
+duration_fields <- c(
+  "DISPATCH_RESPONSE_SECONDS_QY",
+  "INCIDENT_RESPONSE_SECONDS_QY",
+  "INCIDENT_TRAVEL_TM_SECONDS_QY"
+)
+
+ems[, (duration_fields) := lapply(
+  .SD,
+  function(x) as.numeric(gsub(",", "", x, fixed = TRUE))
+), .SDcols = duration_fields]
+
+# Check missing, zero, and negative response times by validity flag.
+ems[, .(
+  incidents = .N,
+  missing_response_time = sum(is.na(INCIDENT_RESPONSE_SECONDS_QY)),
+  zero_response_time = sum(INCIDENT_RESPONSE_SECONDS_QY == 0, na.rm = TRUE),
+  negative_response_time = sum(INCIDENT_RESPONSE_SECONDS_QY < 0, na.rm = TRUE)
+), by = VALID_INCIDENT_RSPNS_TIME_INDC]
+
+# Summarize nonmissing response times flagged as valid, in minutes.
+valid_response_minutes <- ems[
+  VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+    !is.na(INCIDENT_RESPONSE_SECONDS_QY),
+  INCIDENT_RESPONSE_SECONDS_QY / 60
+]
+
+quantile(
+  valid_response_minutes,
+  probs = c(0, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1),
+  na.rm = TRUE
+)
+
+# Examine the 10 longest recorded responses flagged as valid.
+ems[
+  VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+    !is.na(INCIDENT_RESPONSE_SECONDS_QY)
+][
+  order(-INCIDENT_RESPONSE_SECONDS_QY),
+  .(
+    INCIDENT_ID,
+    INCIDENT_DATETIME,
+    INITIAL_SEVERITY_LEVEL_CODE,
+    COMMUNITYDISTRICT,
+    INCIDENT_RESPONSE_SECONDS_QY,
+    INCIDENT_DISPOSITION_CODE,
+    STANDBY_INDICATOR,
+    TRANSFER_INDICATOR,
+    REOPEN_INDICATOR
+  )
+][1:10]
+
+# Examine missing and zero/negative durations across incident-status fields.
+status_fields <- c(
+  "INCIDENT_DISPOSITION_CODE",
+  "STANDBY_INDICATOR",
+  "TRANSFER_INDICATOR",
+  "REOPEN_INDICATOR"
+)
+
+status_checks <- rbindlist(lapply(status_fields, function(field) {
+  result <- ems[, .(
+    incidents = .N,
+    missing_response_time = sum(is.na(INCIDENT_RESPONSE_SECONDS_QY)),
+    nonpositive_response_time = sum(
+      INCIDENT_RESPONSE_SECONDS_QY <= 0,
+      na.rm = TRUE
+    ),
+    invalid_response_flag = sum(
+      VALID_INCIDENT_RSPNS_TIME_INDC == "N",
+      na.rm = TRUE
+    )
+  ), by = field]
+
+  setnames(result, field, "category")
+  result[, category := as.character(category)]
+  result[, field := field]
+  result
+}))
+
+status_checks[
+  , missing_percent := round(100 * missing_response_time / incidents, 2)
+]
+
+status_checks[order(field, -incidents)]
+```
+
+The response-time validity flag (VALID_INCIDENT_RSPNS_TIME_INDC) is consistent with missingness: all 102,080 incidents flagged invalid have missing response times, while all 1,510,190 incidents flagged valid have recorded times. Among valid responses, 14,596 have a response time of zero, and none are negative.
+
+Across all severity levels, the median valid response time is 9.55 minutes, the 95th percentile is 50.37 minutes, and the maximum is 539.10 minutes. Several of the longest responses involve standby or reopened incidents. None of the ten longest responses have initial severity codes 1–3.
+
+Missing response times are especially common among cancelled incidents and incidents for which no unit was sent. Further checks will examine these patterns by severity, investigate zero and extreme durations using the underlying timestamps, and summarize high-priority responses separately. Records are retained while these checks are performed.
+
+## Investigate missing, zero, and extreme response times
+
+```{r}
+# Work on a separate table so the imported data remain available.
+response_review <- copy(ems)
+
+response_review[, high_priority :=
+  INITIAL_SEVERITY_LEVEL_CODE %in% 1:3
+]
+
+response_review[, response_minutes :=
+  INCIDENT_RESPONSE_SECONDS_QY / 60
+]
+
+# Independently calculate creation-to-arrival duration from timestamps.
+response_review[, timestamp_response_seconds := as.numeric(
+  difftime(
+    FIRST_ON_SCENE_DATETIME,
+    INCIDENT_DATETIME,
+    units = "secs"
+  )
+)]
+
+# Missingness by disposition and priority group.
+missing_by_disposition <- response_review[, .(
+  incidents = .N,
+  missing_response_time = sum(is.na(INCIDENT_RESPONSE_SECONDS_QY))
+), by = .(high_priority, INCIDENT_DISPOSITION_CODE)]
+
+missing_by_disposition[, missing_percent :=
+  round(100 * missing_response_time / incidents, 2)
+]
+
+missing_by_disposition[
+  order(high_priority, -missing_response_time)
+]
+
+# Identify call types and dispositions associated with zero times.
+zero_patterns <- response_review[
+  INCIDENT_RESPONSE_SECONDS_QY == 0,
+  .N,
+  by = .(
+    INITIAL_SEVERITY_LEVEL_CODE,
+    INITIAL_CALL_TYPE,
+    INCIDENT_DISPOSITION_CODE,
+    STANDBY_INDICATOR,
+    REOPEN_INDICATOR
+  )
+]
+
+head(zero_patterns[order(-N)], 20)
+
+# Check whether zero recorded times also have identical timestamps.
+response_review[
+  INCIDENT_RESPONSE_SECONDS_QY == 0,
+  .(
+    incidents = .N,
+    missing_arrival_timestamp = sum(is.na(FIRST_ON_SCENE_DATETIME)),
+    timestamps_also_give_zero = sum(
+      timestamp_response_seconds == 0,
+      na.rm = TRUE
+    ),
+    timestamps_give_nonzero = sum(
+      timestamp_response_seconds != 0,
+      na.rm = TRUE
+    )
+  ),
+  by = high_priority
+]
+
+# Distribution by initial severity, among responses flagged valid.
+response_review[
+  VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+    !is.na(response_minutes),
+  .(
+    incidents = .N,
+    zero_times = sum(response_minutes == 0),
+    median_minutes = median(response_minutes),
+    p90_minutes = unname(quantile(response_minutes, 0.90)),
+    p95_minutes = unname(quantile(response_minutes, 0.95)),
+    p99_minutes = unname(quantile(response_minutes, 0.99)),
+    maximum_minutes = max(response_minutes)
+  ),
+  by = INITIAL_SEVERITY_LEVEL_CODE
+][order(INITIAL_SEVERITY_LEVEL_CODE)]
+
+# Use 120 minutes only as a review cutoff for extreme observations.
+# This is not an exclusion rule or the proposed delay threshold.
+response_review[
+  VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+    !is.na(response_minutes),
+  .(
+    valid_responses = .N,
+    responses_over_120_minutes = sum(response_minutes > 120),
+    percent_over_120_minutes = round(
+      100 * mean(response_minutes > 120), 2
+    )
+  ),
+  by = .(high_priority, STANDBY_INDICATOR, REOPEN_INDICATOR)
+][order(high_priority, -responses_over_120_minutes)]
+
+# Inspect the longest valid responses in each priority group.
+longest_responses <- response_review[
+  VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+    !is.na(response_minutes)
+][
+  order(-response_minutes),
+  head(.SD, 10),
+  by = high_priority,
+  .SDcols = c(
+    "INCIDENT_ID",
+    "INITIAL_SEVERITY_LEVEL_CODE",
+    "INITIAL_CALL_TYPE",
+    "INCIDENT_DATETIME",
+    "FIRST_ASSIGNMENT_DATETIME",
+    "FIRST_ON_SCENE_DATETIME",
+    "response_minutes",
+    "timestamp_response_seconds",
+    "INCIDENT_DISPOSITION_CODE",
+    "STANDBY_INDICATOR",
+    "REOPEN_INDICATOR"
+  )
+]
+
+longest_responses[, timestamp_difference_seconds :=
+  response_minutes * 60 - timestamp_response_seconds
+]
+
+longest_responses
+```
+
+Among 603,430 high-priority incidents (initial severity codes 1–3), 16,315 (2.7%) lack recorded response times. Missingness is lower than among other severity levels (8.5%).
+
+There are 1,998 high-priority incidents with zero response times. In every case, the creation and arrival timestamps are identical. These records are internally consistent, but their call types, dispositions, and assignment timestamps need review before deciding whether to include them.
+
+Among valid responses, median response times are 5.75 minutes for severity 1, 7.37 minutes for severity 2, and 7.48 minutes for severity 3. Only 56 high-priority responses exceed the 120-minute review cutoff. The ten longest agree with their timestamps, and none are flagged as standby or reopened. We will retain extreme durations provisionally and assess their influence later.
+
+## Review high-priority incidents with zero response times
+
+```{r}
+# Create a separate table for reviewing zero-time high-priority calls.
+high_priority_zeros <- response_review[
+  high_priority == TRUE &
+    !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+    INCIDENT_RESPONSE_SECONDS_QY == 0
+]
+
+# Calculate assignment timing relative to incident creation and arrival.
+high_priority_zeros[, creation_to_assignment_seconds := as.numeric(
+  difftime(
+    FIRST_ASSIGNMENT_DATETIME,
+    INCIDENT_DATETIME,
+    units = "secs"
+  )
+)]
+
+high_priority_zeros[, assignment_to_arrival_seconds := as.numeric(
+  difftime(
+    FIRST_ON_SCENE_DATETIME,
+    FIRST_ASSIGNMENT_DATETIME,
+    units = "secs"
+  )
+)]
+
+# Review the most common call-type and disposition combinations.
+zero_call_patterns <- high_priority_zeros[, .N, by = .(
+  INITIAL_SEVERITY_LEVEL_CODE,
+  INITIAL_CALL_TYPE,
+  INCIDENT_DISPOSITION_CODE
+)]
+
+head(zero_call_patterns[order(-N)], 20)
+
+# Compare the frequency of zero times across dispositions.
+zero_by_disposition <- response_review[
+  high_priority == TRUE &
+    VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+    !is.na(INCIDENT_RESPONSE_SECONDS_QY),
+  .(
+    valid_responses = .N,
+    zero_responses = sum(INCIDENT_RESPONSE_SECONDS_QY == 0)
+  ),
+  by = INCIDENT_DISPOSITION_CODE
+]
+
+zero_by_disposition[, zero_percent :=
+  round(100 * zero_responses / valid_responses, 2)
+]
+
+zero_by_disposition[order(-zero_responses)]
+
+# Check whether assignment and arrival timings form a consistent sequence.
+high_priority_zeros[, .(
+  zero_responses = .N,
+  missing_assignment_time = sum(is.na(FIRST_ASSIGNMENT_DATETIME)),
+  assignment_before_creation = sum(
+    creation_to_assignment_seconds < 0, na.rm = TRUE
+  ),
+  assignment_at_creation = sum(
+    creation_to_assignment_seconds == 0, na.rm = TRUE
+  ),
+  assignment_after_creation = sum(
+    creation_to_assignment_seconds > 0, na.rm = TRUE
+  )
+)]
+
+# Review the validity flag and special-status indicators.
+high_priority_zeros[, .N, by = .(
+  VALID_INCIDENT_RSPNS_TIME_INDC,
+  VALID_DISPATCH_RSPNS_TIME_INDC,
+  STANDBY_INDICATOR,
+  REOPEN_INDICATOR,
+  SPECIAL_EVENT_INDICATOR,
+  TRANSFER_INDICATOR
+)][order(-N)]
+
+# Inspect a reproducible sample of individual zero-time records.
+set.seed(2025)
+zero_sample <- high_priority_zeros[
+  sample.int(.N, min(20L, .N)),
+  .(
+    INCIDENT_ID,
+    INITIAL_SEVERITY_LEVEL_CODE,
+    INITIAL_CALL_TYPE,
+    INCIDENT_DISPOSITION_CODE,
+    INCIDENT_DATETIME,
+    FIRST_ASSIGNMENT_DATETIME,
+    FIRST_ACTIVATION_DATETIME,
+    FIRST_ON_SCENE_DATETIME,
+    DISPATCH_RESPONSE_SECONDS_QY,
+    INCIDENT_TRAVEL_TM_SECONDS_QY,
+    creation_to_assignment_seconds,
+    assignment_to_arrival_seconds
+  )
+]
+
+zero_sample
+```
+
+
+All 1,998 high-priority incidents with zero response times have identical creation, assignment, and arrival timestamps. Most ended in patient transport or refusal of medical aid, and very few were flagged as standby or reopened incidents. The available fields do not establish why these timestamps are identical.
+
+We will retain these records provisionally and flag them for later analysis. We can compare forecasts using recent call-volume predictors that include versus exclude zero-time incidents, holding the outcome and evaluation periods constant.
+
+## Validate community district codes against the boundary dataset
+
+```{r}
+# Find the community district CSV in the raw data folder.
+boundary_files <- list.files(
+  "../data/raw",
+  pattern = "^Community_Districts.*\\.csv$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+if (length(boundary_files) != 1L) {
+  stop("Expected one Community_Districts CSV in data/raw. Check the filename.")
+}
+
+# Read the district IDs. Geometry is unnecessary for this code check.
+district_boundaries <- fread(
+  boundary_files,
+  select = "BoroCd",
+  colClasses = list(character = "BoroCd")
+)
+
+boundary_codes <- unique(trimws(district_boundaries$BoroCd))
+
+# Define the city's 59 ordinary community districts.
+# Other mapped codes represent special areas requiring separate review.
+ordinary_district_codes <- c(
+  sprintf("1%02d", 1:12),
+  sprintf("2%02d", 1:12),
+  sprintf("3%02d", 1:18),
+  sprintf("4%02d", 1:14),
+  sprintf("5%02d", 1:3)
+)
+
+# Confirm the boundary file includes all 59 ordinary districts.
+setdiff(ordinary_district_codes, boundary_codes)
+
+# Show additional codes supplied in the boundary file.
+setdiff(boundary_codes, ordinary_district_codes)
+
+# Make a separate geography review table.
+geography_review <- ems[, .(
+  INCIDENT_ID,
+  COMMUNITYDISTRICT,
+  BOROUGH,
+  INITIAL_SEVERITY_LEVEL_CODE
+)]
+
+geography_review[, district_code := trimws(COMMUNITYDISTRICT)]
+geography_review[district_code == "", district_code := NA_character_]
+
+geography_review[, geographic_status := fcase(
+  is.na(district_code), "Missing district",
+  !(district_code %in% boundary_codes), "Unmatched district code",
+  district_code %in% ordinary_district_codes, "Ordinary community district",
+  default = "Mapped special area"
+)]
+
+geography_review[, high_priority :=
+  INITIAL_SEVERITY_LEVEL_CODE %in% 1:3
+]
+
+# Summarize geography coverage for all calls and high-priority calls.
+geography_summary <- geography_review[, .(
+  incidents = .N,
+  high_priority_incidents = sum(high_priority)
+), by = geographic_status]
+
+geography_summary[, percent_all_incidents :=
+  round(100 * incidents / sum(incidents), 2)
+]
+
+geography_summary[, percent_high_priority :=
+  round(100 * high_priority_incidents / sum(high_priority_incidents), 2)
+]
+
+geography_summary[order(-incidents)]
+
+# List unmatched codes and mapped special areas.
+geography_review[
+  geographic_status %in% c("Unmatched district code", "Mapped special area"),
+  .N,
+  by = .(geographic_status, district_code, BOROUGH)
+][order(geographic_status, -N)]
+
+# Check district borough prefixes against the recorded borough.
+borough_prefixes <- c(
+  MANHATTAN = "1",
+  BRONX = "2",
+  BROOKLYN = "3",
+  QUEENS = "4",
+  "RICHMOND / STATEN ISLAND" = "5",
+  "STATEN ISLAND" = "5"
+)
+
+geography_review[, expected_prefix :=
+  unname(borough_prefixes[toupper(trimws(BOROUGH))])
+]
+
+geography_review[, borough_check := fcase(
+  is.na(district_code), "Missing district",
+  is.na(expected_prefix), "Unknown borough",
+  substr(district_code, 1, 1) == expected_prefix, "Matches",
+  default = "Mismatch"
+)]
+
+geography_review[, .(
+  incidents = .N,
+  high_priority_incidents = sum(high_priority)
+), by = borough_check][order(-incidents)]
+
+geography_review[
+  borough_check == "Mismatch",
+  .(
+    incidents = .N,
+    high_priority_incidents = sum(high_priority)
+  ),
+  by = .(district_code, BOROUGH)
+][order(-incidents)]
+
+# Check that each ordinary district is represented in the EMS data.
+observed_district_codes <- unique(geography_review$district_code)
+setdiff(ordinary_district_codes, observed_district_codes)
+```
+
+
+All nonmissing EMS community district codes match the boundary file, and all 59 ordinary community districts are represented. Ordinary districts account for 98.67% of incidents and 99.08% of high-priority incidents. The remaining records have missing district codes or belong to mapped special areas.
+
+There are 2,075 incidents, including 733 high-priority incidents, whose district codes conflict with their recorded borough. For the initial district-level analysis, we will use ordinary community districts with consistent borough assignments. The original data and review flags remain available for later comparisons.
+
+## Define initial demand and response-time analysis samples
+
+```{r}
+# Attach geography checks to a separate copy of the incident data.
+analysis_records <- copy(ems)
+
+geography_flags <- geography_review[, .(
+  INCIDENT_ID,
+  district_code,
+  geographic_status,
+  borough_check
+)]
+
+analysis_records <- merge(
+  analysis_records,
+  geography_flags,
+  by = "INCIDENT_ID",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+# Define eligibility and review flags.
+analysis_records[, geography_eligible :=
+  !is.na(geographic_status) &
+    geographic_status == "Ordinary community district" &
+    !is.na(borough_check) &
+    borough_check == "Matches"
+]
+
+analysis_records[, high_priority :=
+  INITIAL_SEVERITY_LEVEL_CODE %in% 1:3
+]
+
+analysis_records[, response_time_eligible :=
+  !is.na(VALID_INCIDENT_RSPNS_TIME_INDC) &
+    VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+    !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+    INCIDENT_RESPONSE_SECONDS_QY >= 0
+]
+
+analysis_records[, zero_response_time :=
+  !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+    INCIDENT_RESPONSE_SECONDS_QY == 0
+]
+
+analysis_records[, response_over_120_minutes :=
+  !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+    INCIDENT_RESPONSE_SECONDS_QY > 120 * 60
+]
+
+# Demand sample includes calls of every severity, even when their
+# response time is missing. Geography must be usable.
+demand_incidents <- analysis_records[
+  geography_eligible == TRUE
+]
+
+# Response sample contains high-priority calls with valid, positive response times.
+# Extreme durations remain included.
+high_priority_responses <- demand_incidents[
+  high_priority == TRUE &
+    response_time_eligible == TRUE &
+    INCIDENT_RESPONSE_SECONDS_QY > 0
+]
+
+# Show how each restriction affects the number of incidents.
+sample_counts <- data.table(
+  sample = c(
+    "All imported incidents",
+    "Usable geography: demand sample",
+    "High-priority calls with usable geography",
+    "High-priority calls with usable geography and valid response times"
+  ),
+  incidents = c(
+    nrow(analysis_records),
+    nrow(demand_incidents),
+    demand_incidents[high_priority == TRUE, .N],
+    nrow(high_priority_responses)
+  )
+)
+
+sample_counts[, percent_of_import :=
+  round(100 * incidents / nrow(analysis_records), 2)
+]
+
+sample_counts
+
+# Count retained zero and extreme response times in the outcome sample.
+high_priority_responses[, .(
+  incidents = .N,
+  zero_response_times = sum(zero_response_time),
+  response_times_over_120_minutes = sum(response_over_120_minutes)
+)]
+
+# Check the number of incidents available in each ordinary district.
+district_sample_counts <- demand_incidents[, .(
+  all_calls = .N,
+  high_priority_calls = sum(high_priority),
+  high_priority_valid_responses = sum(
+    high_priority & response_time_eligible
+  )
+), by = district_code]
+
+district_sample_counts[order(high_priority_valid_responses)]
+
+# Confirm all 59 districts remain represented.
+setdiff(
+  ordinary_district_codes,
+  unique(demand_incidents$district_code)
+)
+```
+
+
+The geographically eligible response-time sample contains 581,136 high-priority incidents, including 1,933 zero-time responses and 56 responses exceeding two hours. We will exclude zero-time responses from the response-time analysis because their interpretation is uncertain, while retaining those calls for demand predictors.
+
+We will retain extreme valid response times. For the proposed delayed-call count, each incident above the threshold contributes one delayed call regardless of how far it exceeds the threshold.
+
+## Compare four-hour and eight-hour district windows
+
+```{r}
+# Use fixed local-clock windows:
+# 4-hour windows start at midnight, 4 a.m., 8 a.m., noon, 4 p.m., 8 p.m.
+# 8-hour windows start at midnight, 8 a.m., and 4 p.m.
+
+local_timezone <- "America/New_York"
+
+study_start <- as.POSIXct(
+  "2025-01-01 00:00:00",
+  tz = local_timezone
+)
+
+study_end <- as.POSIXct(
+  "2026-01-01 00:00:00",
+  tz = local_timezone
+)
+
+study_dates <- seq(
+  as.Date("2025-01-01"),
+  as.Date("2025-12-31"),
+  by = "day"
+)
+
+# Keep zero-time incidents in demand counts.
+# Compare valid high-priority response counts with and without zeros.
+window_calls <- demand_incidents[
+  INCIDENT_DATETIME >= study_start & INCIDENT_DATETIME < study_end,
+  .(
+    district_code,
+    local_date = as.Date(INCIDENT_DATETIME, tz = local_timezone),
+    local_hour = as.integer(format(
+      INCIDENT_DATETIME,
+      "%H",
+      tz = local_timezone
+    )),
+    high_priority,
+    valid_high_priority_response =
+      high_priority & response_time_eligible,
+    positive_high_priority_response =
+      high_priority &
+      response_time_eligible &
+      !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+      INCIDENT_RESPONSE_SECONDS_QY > 0
+  )
+]
+
+window_tables <- lapply(c(4L, 8L), function(hours) {
+  calls <- copy(window_calls)
+
+  calls[, window_start_hour :=
+    as.integer(floor(local_hour / hours) * hours)
+  ]
+
+  counts <- calls[, .(
+    all_calls = .N,
+    high_priority_calls = sum(high_priority),
+    valid_responses_including_zeros = sum(valid_high_priority_response),
+    valid_responses_excluding_zeros = sum(positive_high_priority_response)
+  ), by = .(district_code, local_date, window_start_hour)]
+
+  # Create one row for every district and local-clock window,
+  # including windows with no calls.
+  grid <- CJ(
+    district_code = ordinary_district_codes,
+    local_date = study_dates,
+    window_start_hour = seq.int(0L, 23L, by = hours)
+  )
+
+  result <- merge(
+    grid,
+    counts,
+    by = c("district_code", "local_date", "window_start_hour"),
+    all.x = TRUE
+  )
+
+  count_fields <- c(
+    "all_calls",
+    "high_priority_calls",
+    "valid_responses_including_zeros",
+    "valid_responses_excluding_zeros"
+  )
+
+  for (field in count_fields) {
+    set(result, which(is.na(result[[field]])), field, 0L)
+  }
+
+  result[, window_hours := hours]
+
+  # Construct each endpoint independently in local time.
+  result[, window_start := as.POSIXct(
+    paste(local_date, sprintf("%02d:00:00", window_start_hour)),
+    format = "%Y-%m-%d %H:%M:%S",
+    tz = local_timezone
+  )]
+
+  result[, window_end := as.POSIXct(
+    paste(
+      local_date + as.integer(window_start_hour + hours >= 24L),
+      sprintf("%02d:00:00", (window_start_hour + hours) %% 24L)
+    ),
+    format = "%Y-%m-%d %H:%M:%S",
+    tz = local_timezone
+  )]
+
+  result[, actual_window_hours := as.numeric(
+    difftime(window_end, window_start, units = "hours")
+  )]
+
+  result[, clock_change_window :=
+    actual_window_hours != window_hours
+  ]
+
+  result
+})
+
+district_windows <- rbindlist(window_tables)
+
+# Compare counts across all district-windows, including empty windows.
+window_counts_long <- melt(
+  district_windows,
+  id.vars = c(
+    "district_code",
+    "window_hours",
+    "local_date",
+    "window_start_hour",
+    "clock_change_window"
+  ),
+  measure.vars = c(
+    "all_calls",
+    "high_priority_calls",
+    "valid_responses_including_zeros",
+    "valid_responses_excluding_zeros"
+  ),
+  variable.name = "call_group",
+  value.name = "calls"
+)
+
+window_summary <- window_counts_long[, .(
+  district_windows = .N,
+  total_calls = sum(calls),
+  mean_calls = round(mean(calls), 2),
+  median_calls = as.numeric(median(calls)),
+  p25_calls = as.numeric(quantile(calls, 0.25)),
+  p75_calls = as.numeric(quantile(calls, 0.75)),
+  percent_empty = round(100 * mean(calls == 0), 2),
+  percent_under_five = round(100 * mean(calls < 5), 2)
+), by = .(window_hours, call_group)]
+
+window_summary[order(call_group, window_hours)]
+
+# Compare district-level coverage with and without zero-time responses.
+district_window_summary <- window_counts_long[
+  call_group %in% c(
+    "valid_responses_including_zeros",
+    "valid_responses_excluding_zeros"
+  ),
+  .(
+    median_valid_responses = as.numeric(median(calls)),
+    percent_empty = round(100 * mean(calls == 0), 2),
+    percent_under_five = round(100 * mean(calls < 5), 2)
+  ),
+  by = .(window_hours, call_group, district_code)
+]
+
+district_window_summary[
+  order(window_hours, call_group, median_valid_responses, -percent_empty)
+]
+
+# Inspect windows that contain a daylight saving clock change.
+unique(district_windows[
+  clock_change_window == TRUE,
+  .(
+    window_hours,
+    local_date,
+    window_start_hour,
+    window_start,
+    window_end,
+    actual_window_hours
+  )
+])[order(window_hours, local_date)]
+
+# Confirm both window lengths preserve the same incident totals.
+district_windows[, .(
+  all_calls = sum(all_calls),
+  high_priority_calls = sum(high_priority_calls),
+  valid_responses_including_zeros = sum(valid_responses_including_zeros),
+  valid_responses_excluding_zeros = sum(valid_responses_excluding_zeros)
+), by = window_hours]
+
+# Check expected numbers of district-windows and complete endpoints.
+stopifnot(
+  nrow(district_windows[window_hours == 4L]) ==
+    length(ordinary_district_codes) * length(study_dates) * 6L,
+  nrow(district_windows[window_hours == 8L]) ==
+    length(ordinary_district_codes) * length(study_dates) * 3L,
+  !anyNA(district_windows$window_start),
+  !anyNA(district_windows$window_end)
+)
+```
+
+Using fixed local-clock windows and excluding zero response times, the median number of valid high-priority responses is four per community district over four hours and eight over eight hours. Approximately 5.01% of four-hour windows are empty, compared with 0.74% of eight-hour windows. Windows with fewer than five valid high-priority responses account for 57.67% and 21.12%, respectively.
+
+Both window lengths preserve the same incident totals. Window boundaries remain consistent in local time, with actual elapsed durations recorded for daylight saving changes.
+
+We will provisionally examine responses exceeding ten minutes. NYC’s Independent Budget Office uses ten minutes as a reporting cutoff in its analysis of EMS dispatch data. We adopt it as an initial research definition and will compare the resulting counts across window lengths and severity groups before settling on the prediction target.
+
+Source: [NYC Independent Budget Office, March 2026, page 5](https://www.ibo.nyc.gov/assets/ibo/downloads/pdf/public-safety/2026/2026-march-trends-from-a-decade.pdf)
+
+
+## Compare responses exceeding ten minutes across window lengths and severity groups
+
+```{r}
+response_threshold_seconds <- 10 * 60
+
+# Use positive, valid response times for response-time denominators.
+# Keep all geographically eligible calls available for demand counts.
+threshold_calls <- demand_incidents[
+  INCIDENT_DATETIME >= study_start & INCIDENT_DATETIME < study_end,
+  .(
+    district_code,
+    local_date = as.Date(INCIDENT_DATETIME, tz = local_timezone),
+    local_hour = as.integer(format(
+      INCIDENT_DATETIME,
+      "%H",
+      tz = local_timezone
+    )),
+    high_priority,
+    valid_response =
+      response_time_eligible &
+      !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+      INCIDENT_RESPONSE_SECONDS_QY > 0,
+    exceeds_threshold =
+      response_time_eligible &
+      !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+      INCIDENT_RESPONSE_SECONDS_QY > response_threshold_seconds
+  )
+]
+
+# Summarize valid-response totals and threshold exceedances.
+threshold_window_tables <- lapply(c(4L, 8L), function(hours) {
+  calls <- copy(threshold_calls)
+
+  calls[, window_start_hour :=
+    as.integer(floor(local_hour / hours) * hours)
+  ]
+
+  counts <- calls[, .(
+    valid_responses_all_severities = sum(valid_response),
+    valid_responses_high_priority = sum(valid_response & high_priority),
+    over_10_minutes_all_severities = sum(exceeds_threshold),
+    over_10_minutes_high_priority = sum(exceeds_threshold & high_priority)
+  ), by = .(district_code, local_date, window_start_hour)]
+
+  # Reuse the complete grid, including windows with no incidents.
+  grid <- district_windows[
+    window_hours == hours,
+    .(
+      district_code,
+      local_date,
+      window_start_hour,
+      window_hours,
+      window_start,
+      window_end,
+      actual_window_hours,
+      clock_change_window
+    )
+  ]
+
+  result <- merge(
+    grid,
+    counts,
+    by = c("district_code", "local_date", "window_start_hour"),
+    all.x = TRUE
+  )
+
+  count_fields <- c(
+    "valid_responses_all_severities",
+    "valid_responses_high_priority",
+    "over_10_minutes_all_severities",
+    "over_10_minutes_high_priority"
+  )
+
+  for (field in count_fields) {
+    set(result, which(is.na(result[[field]])), field, 0L)
+  }
+
+  result
+})
+
+threshold_windows <- rbindlist(threshold_window_tables)
+
+# Build one row per severity group and district-window.
+threshold_counts_long <- rbindlist(list(
+  threshold_windows[, .(
+    district_code,
+    local_date,
+    window_start_hour,
+    window_hours,
+    clock_change_window,
+    severity_group = "High priority: initial codes 1–3",
+    valid_responses = valid_responses_high_priority,
+    responses_over_10_minutes = over_10_minutes_high_priority
+  )],
+  threshold_windows[, .(
+    district_code,
+    local_date,
+    window_start_hour,
+    window_hours,
+    clock_change_window,
+    severity_group = "All severity levels",
+    valid_responses = valid_responses_all_severities,
+    responses_over_10_minutes = over_10_minutes_all_severities
+  )]
+))
+
+# Compare the candidate outcomes across all district-windows.
+threshold_summary <- threshold_counts_long[, .(
+  district_windows = .N,
+  valid_responses = sum(valid_responses),
+  total_over_10_minutes = sum(responses_over_10_minutes),
+  percent_of_responses_over_10_minutes = round(
+    100 * sum(responses_over_10_minutes) / sum(valid_responses), 2
+  ),
+  mean_over_10_minutes = round(mean(responses_over_10_minutes), 2),
+  median_over_10_minutes = as.numeric(
+    median(responses_over_10_minutes)
+  ),
+  p25_over_10_minutes = as.numeric(
+    quantile(responses_over_10_minutes, 0.25)
+  ),
+  p75_over_10_minutes = as.numeric(
+    quantile(responses_over_10_minutes, 0.75)
+  ),
+  percent_windows_with_zero = round(
+    100 * mean(responses_over_10_minutes == 0), 2
+  ),
+  percent_windows_under_five = round(
+    100 * mean(responses_over_10_minutes < 5), 2
+  )
+), by = .(window_hours, severity_group)]
+
+threshold_summary[order(severity_group, window_hours)]
+
+# Show whether sparsity is concentrated in particular districts.
+district_threshold_summary <- threshold_counts_long[, .(
+  total_over_10_minutes = sum(responses_over_10_minutes),
+  mean_over_10_minutes = round(mean(responses_over_10_minutes), 2),
+  median_over_10_minutes = as.numeric(
+    median(responses_over_10_minutes)
+  ),
+  percent_windows_with_zero = round(
+    100 * mean(responses_over_10_minutes == 0), 2
+  ),
+  percent_windows_under_five = round(
+    100 * mean(responses_over_10_minutes < 5), 2
+  )
+), by = .(window_hours, severity_group, district_code)]
+
+# Display the five sparsest districts for each candidate.
+district_threshold_summary[
+  order(-percent_windows_with_zero, mean_over_10_minutes),
+  head(.SD, 5L),
+  by = .(window_hours, severity_group)
+]
+
+# Verify that both window lengths preserve the threshold totals.
+threshold_counts_long[, .(
+  valid_responses = sum(valid_responses),
+  total_over_10_minutes = sum(responses_over_10_minutes)
+), by = .(window_hours, severity_group)][
+  order(severity_group, window_hours)
+]
+```
+
+Among high-priority calls with valid, positive response times, 142,735 responses exceeded ten minutes, representing 24.64% of the eligible sample. The median count per community district was one in four-hour windows and two in eight-hour windows. Approximately 45.35% of four-hour windows had no responses exceeding ten minutes, compared with 25.44% of eight-hour windows.
+
+Across all severity levels, 698,881 responses exceeded ten minutes (47.38% of eligible responses). Median counts were four per four-hour window and nine per eight-hour window, with empty-window rates of 7.52% and 1.95%, respectively.
+
+We will initially retain the high-priority target and compare both window lengths against a historical baseline. These counts suggest that eight-hour windows may be easier to forecast, but predictive performance will determine whether recent call activity adds value. Broadening the target to all severity levels remains an option.
+
+
+## Check monthly variation and define rolling test periods
+
+We will examine monthly changes in high-priority call volume and responses exceeding ten minutes. Daily and per-window averages account for differences in month length.
+
+We will evaluate forecasts during the last seven days of each month, starting in April. For each test week, training will use only observations before that week. Earlier test weeks can become training data for later forecasts, when their outcomes would already be known.
+
+```{r}
+# One row per district and local time window.
+forecast_data <- copy(threshold_counts_long[
+  startsWith(severity_group, "High priority"),
+  .(
+    district_code,
+    local_date,
+    window_start_hour,
+    window_hours,
+    clock_change_window,
+    valid_responses,
+    responses_over_10_minutes
+  )
+])
+
+forecast_data[, weekday := as.integer(format(local_date, "%u"))]
+forecast_data[, month := format(local_date, "%Y-%m")]
+
+setorder(
+  forecast_data,
+  window_hours,
+  local_date,
+  window_start_hour,
+  district_code
+)
+
+# Verify observation keys and outcome counts.
+observation_keys <- c(
+  "district_code",
+  "local_date",
+  "window_start_hour",
+  "window_hours"
+)
+
+stopifnot(
+  anyDuplicated(forecast_data, by = observation_keys) == 0L,
+  !anyNA(forecast_data$valid_responses),
+  !anyNA(forecast_data$responses_over_10_minutes),
+  all(forecast_data$responses_over_10_minutes >= 0),
+  all(
+    forecast_data$responses_over_10_minutes <=
+      forecast_data$valid_responses
+  )
+)
+
+# High-priority calls received per day, including calls without
+# valid response times, using the geographically eligible demand sample.
+monthly_demand <- demand_incidents[
+  high_priority == TRUE &
+    INCIDENT_DATETIME >= study_start &
+    INCIDENT_DATETIME < study_end,
+  .(high_priority_calls = .N),
+  by = .(
+    month = format(
+      INCIDENT_DATETIME,
+      "%Y-%m",
+      tz = local_timezone
+    )
+  )
+]
+
+# Monthly response summaries.
+# Totals are citywide; per-window means average across district-windows.
+monthly_summary <- forecast_data[, .(
+  days = uniqueN(local_date),
+  district_windows = .N,
+  valid_responses = sum(valid_responses),
+  total_over_10_minutes = sum(responses_over_10_minutes),
+  valid_responses_per_day = sum(valid_responses) / uniqueN(local_date),
+  over_10_minutes_per_day =
+    sum(responses_over_10_minutes) / uniqueN(local_date),
+  percent_over_10_minutes =
+    100 * sum(responses_over_10_minutes) / sum(valid_responses),
+  mean_over_10_minutes_per_window = mean(responses_over_10_minutes),
+  percent_empty_windows =
+    100 * mean(responses_over_10_minutes == 0)
+), by = .(window_hours, month)]
+
+monthly_summary <- merge(
+  monthly_summary,
+  monthly_demand,
+  by = "month",
+  all.x = TRUE
+)
+
+monthly_summary[, high_priority_calls_per_day :=
+  high_priority_calls / days
+]
+
+round_fields <- c(
+  "valid_responses_per_day",
+  "over_10_minutes_per_day",
+  "percent_over_10_minutes",
+  "mean_over_10_minutes_per_window",
+  "percent_empty_windows",
+  "high_priority_calls_per_day"
+)
+
+monthly_summary[, (round_fields) :=
+  lapply(.SD, round, digits = 2),
+  .SDcols = round_fields
+]
+
+monthly_summary[order(window_hours, month)]
+
+# Plot monthly demand and the share exceeding ten minutes.
+# Daily totals and response percentages are identical across window lengths.
+monthly_plot_data <- monthly_summary[
+  window_hours == 4L
+][order(month)]
+
+plot(
+  as.Date(paste0(monthly_plot_data$month, "-01")),
+  monthly_plot_data$high_priority_calls_per_day,
+  type = "b",
+  xlab = "Month",
+  ylab = "High-priority calls per day"
+)
+
+plot(
+  as.Date(paste0(monthly_plot_data$month, "-01")),
+  monthly_plot_data$percent_over_10_minutes,
+  type = "b",
+  xlab = "Month",
+  ylab = "Valid high-priority responses exceeding 10 minutes (%)"
+)
+
+# Define the final seven calendar days of each month as test periods.
+month_starts <- seq(
+  as.Date("2025-01-01"),
+  as.Date("2026-01-01"),
+  by = "month"
+)
+
+test_schedule <- data.table(
+  month = format(month_starts[1:12], "%Y-%m"),
+  month_end = month_starts[2:13] - 1L
+)
+
+test_schedule[, test_start := month_end - 6L]
+test_schedule[, test_end := month_end]
+test_schedule[, training_end := test_start - 1L]
+
+# Start evaluation in April to provide earlier training history.
+test_schedule <- test_schedule[
+  test_start >= as.Date("2025-04-01")
+]
+
+test_schedule[, training_start := as.Date("2025-01-01")]
+
+test_schedule[, .(
+  month,
+  training_start,
+  training_end,
+  test_start,
+  test_end
+)]
+
+# Check training history and test coverage for each evaluation period.
+# Each period will receive its own model trained on earlier observations.
+baseline_keys <- c(
+  "window_hours",
+  "district_code",
+  "weekday",
+  "window_start_hour"
+)
+
+rolling_coverage <- rbindlist(lapply(
+  seq_len(nrow(test_schedule)),
+  function(i) {
+    test_begin <- test_schedule$test_start[i]
+    test_finish <- test_schedule$test_end[i]
+
+    training <- forecast_data[local_date < test_begin]
+    testing <- forecast_data[
+      local_date >= test_begin & local_date <= test_finish
+    ]
+
+    history_sizes <- training[
+      , .(training_windows = .N),
+      by = baseline_keys
+    ]
+
+    test_groups <- unique(testing[, ..baseline_keys])
+
+    unmatched_groups <- test_groups[
+      !history_sizes,
+      on = baseline_keys
+    ]
+
+    coverage <- testing[, .(
+      test_observations = .N,
+      test_days = uniqueN(local_date),
+      test_districts = uniqueN(district_code)
+    ), by = window_hours]
+
+    history_summary <- history_sizes[, .(
+      training_observations = sum(training_windows),
+      minimum_windows_per_baseline_group = min(training_windows)
+    ), by = window_hours]
+
+    coverage <- merge(coverage, history_summary, by = "window_hours")
+
+    missing_history <- unmatched_groups[
+      , .(groups_without_history = .N),
+      by = window_hours
+    ]
+
+    coverage <- merge(
+      coverage,
+      missing_history,
+      by = "window_hours",
+      all.x = TRUE
+    )
+
+    coverage[
+      is.na(groups_without_history),
+      groups_without_history := 0L
+    ]
+
+    coverage[, test_month := test_schedule$month[i]]
+    coverage
+  }
+))
+
+rolling_coverage[order(test_month, window_hours)]
+```
+We organized the EMS incidents into an analysis dataset in which each row represents one community district during a specific four-hour or eight-hour period. Each row includes the date, day of the week, time slot, and number of high-priority responses exceeding ten minutes. Periods with no incidents are included with counts of zero. Responses recorded as taking zero seconds are excluded from response-time calculations, while those incidents remain available for measuring incoming call volume.
+
+Monthly comparisons show that the share of eligible high-priority responses exceeding ten minutes ranges from 19.98% in April to 33.67% in December. The average number exceeding ten minutes per community district and four-hour period ranges from 0.87 in March to 1.54 in December. December has the highest exceedance rate despite receiving fewer high-priority calls per day than June, suggesting that call volume alone does not explain the changes. With one year of data, we cannot determine whether these patterns repeat seasonally.
+
+We will assess prediction accuracy during the final seven days of each month, from April through December. For each seven-day period, predictions will use only data available beforehand and will be compared with the counts that actually occurred. Starting in April provides at least three months of earlier observations. Each seven-day period includes all 59 districts, producing 2,478 observations for four-hour periods and 1,239 for eight-hour periods. The checks confirm that every district, weekday, and time-slot combination has earlier observations available.
+
+Next, we will compare two simple prediction methods based on historical averages. For example, to predict a district’s count for a Tuesday from noon to 4 p.m., we will average its counts from earlier Tuesdays during that same time slot. One method will use all available earlier history, and the other will use only the preceding three months. Comparing these predictions with actual counts will show whether recent history better captures changing conditions and provide benchmarks for evaluating more complex models.
+
+
+## Compare forecasts based on longer and recent history
+
+```{r}
+# Forecast each test week using two historical averages.
+# Match district, weekday, and the four-hour or eight-hour clock slot.
+baseline_keys <- c(
+  "window_hours",
+  "district_code",
+  "weekday",
+  "window_start_hour"
+)
+
+baseline_predictions <- rbindlist(lapply(
+  seq_len(nrow(test_schedule)),
+  function(i) {
+    test_begin <- test_schedule$test_start[i]
+    test_finish <- test_schedule$test_end[i]
+
+    # Leave the day immediately before testing out of training.
+    # This allows earlier response outcomes to finish before forecasting.
+    training_cutoff <- test_begin - 1L
+
+    recent_start <- seq(
+      test_begin,
+      by = "-3 months",
+      length.out = 2L
+    )[2L]
+
+    testing <- copy(forecast_data[
+      local_date >= test_begin & local_date <= test_finish
+    ])
+
+    training_all <- forecast_data[
+      local_date < training_cutoff
+    ]
+
+    training_recent <- training_all[
+      local_date >= recent_start
+    ]
+
+    # Include empty district-windows when calculating historical means.
+    averages_all <- training_all[, .(
+      prediction_all_history = mean(responses_over_10_minutes),
+      training_windows_all = .N
+    ), by = baseline_keys]
+
+    averages_recent <- training_recent[, .(
+      prediction_recent_history = mean(responses_over_10_minutes),
+      training_windows_recent = .N
+    ), by = baseline_keys]
+
+    predictions <- merge(
+      testing,
+      averages_all,
+      by = baseline_keys,
+      all.x = TRUE,
+      sort = FALSE
+    )
+
+    predictions <- merge(
+      predictions,
+      averages_recent,
+      by = baseline_keys,
+      all.x = TRUE,
+      sort = FALSE
+    )
+
+    predictions[, test_month := test_schedule$month[i]]
+    predictions[, recent_training_start := recent_start]
+    predictions[, last_training_date := training_cutoff - 1L]
+
+    predictions
+  }
+))
+
+# Confirm both baselines provide a prediction for every test observation.
+stopifnot(
+  !anyNA(baseline_predictions$prediction_all_history),
+  !anyNA(baseline_predictions$prediction_recent_history)
+)
+
+# Keep fractional expected counts when evaluating forecasts.
+baseline_results <- rbindlist(list(
+  baseline_predictions[, .(
+    test_month,
+    window_hours,
+    district_code,
+    local_date,
+    window_start_hour,
+    actual_count = responses_over_10_minutes,
+    baseline = "All earlier history",
+    predicted_count = prediction_all_history,
+    training_windows = training_windows_all
+  )],
+  baseline_predictions[, .(
+    test_month,
+    window_hours,
+    district_code,
+    local_date,
+    window_start_hour,
+    actual_count = responses_over_10_minutes,
+    baseline = "Preceding three months",
+    predicted_count = prediction_recent_history,
+    training_windows = training_windows_recent
+  )]
+))
+
+# Positive error means overprediction; negative means underprediction.
+baseline_results[, error := predicted_count - actual_count]
+
+# Overall accuracy for each baseline and forecast window length.
+baseline_accuracy <- baseline_results[, .(
+  test_observations = .N,
+  mean_actual_count = mean(actual_count),
+  mean_predicted_count = mean(predicted_count),
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(window_hours, baseline)]
+
+numeric_fields <- c(
+  "mean_actual_count",
+  "mean_predicted_count",
+  "MAE",
+  "RMSE",
+  "mean_error"
+)
+
+baseline_accuracy[, (numeric_fields) :=
+  lapply(.SD, round, digits = 3),
+  .SDcols = numeric_fields
+]
+
+baseline_accuracy[order(window_hours, MAE)]
+
+# Examine whether performance changes across test months.
+monthly_baseline_accuracy <- baseline_results[, .(
+  mean_actual_count = mean(actual_count),
+  mean_predicted_count = mean(predicted_count),
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(test_month, window_hours, baseline)]
+
+monthly_baseline_accuracy[, (numeric_fields) :=
+  lapply(.SD, round, digits = 3),
+  .SDcols = numeric_fields
+]
+
+monthly_baseline_accuracy[
+  order(window_hours, test_month, baseline)
+]
+
+# Compare training support for the two averages.
+baseline_results[, .(
+  minimum_training_windows = min(training_windows),
+  median_training_windows = as.numeric(median(training_windows)),
+  maximum_training_windows = max(training_windows)
+), by = .(window_hours, baseline)]
+```
+
+We compared two historical-average prediction methods during the final seven days of each month from April through December 2025. Both methods matched the community district, weekday, and four-hour or eight-hour time slot. One used all earlier observations, while the other used the preceding three months. A one-day gap before each test period allowed earlier responses to finish before their outcomes were used.
+
+Using all earlier history produced slightly lower mean absolute error at both window lengths. For four-hour windows, the average absolute difference between predicted and observed counts was 0.881 responses, compared with 0.897 using three months of history. For eight-hour windows, the corresponding errors were 1.325 and 1.349 responses.
+
+Both methods underpredicted counts on average. The three-month method reduced this overall underprediction but did not improve overall accuracy. We will use all earlier history as the main benchmark when assessing whether a Poisson model incorporating recent call activity improves predictions.
+
+
+Next, we will compare two Poisson regression models that predict the number of high-priority responses exceeding ten minutes in each community district. The first model will use the district, weekday, and time slot. The second will add the number of calls received in that district during the preceding four hours, including calls at all severity levels. Comparing these models will help us determine whether recent call volume improves predictions.
+
+We will fit separate models for four-hour and eight-hour forecasts and evaluate predictions during the final seven days of each month from April through December. Before each test week, we will train new models using observations from January 1 through two days before that week begins, leaving a one-day gap for response outcomes to finish. For example, predictions for April 24–30 will use training data from January 1–April 22. The training period will expand each month. The first four hours of January 1 will be omitted because the preceding call history falls outside our data.
+
+Both Poisson models and the historical-average baseline will use the same training observations and will be evaluated on the same later weeks. The baseline will predict using earlier averages for each district, weekday, and time slot. Comparing prediction errors across all three methods will show whether recent call volume helps the Poisson model and whether either version improves on historical averages.
+
+
+## Fit Poisson models and compare predictions with historical averages
+
+```{r}
+# Attach the start time of each forecast window.
+forecast_keys <- c(
+  "district_code",
+  "local_date",
+  "window_start_hour",
+  "window_hours"
+)
+
+model_data <- merge(
+  copy(forecast_data),
+  district_windows[, c(forecast_keys, "window_start"), with = FALSE],
+  by = forecast_keys,
+  all.x = TRUE,
+  sort = FALSE
+)
+
+# Count all calls received in the district during the preceding four hours.
+# Include every severity level and incidents with zero response times.
+model_data[, recent_calls_4h := NA_integer_]
+
+for (district in ordinary_district_codes) {
+  call_times <- sort(as.numeric(
+    demand_incidents[
+      district_code == district,
+      INCIDENT_DATETIME
+    ]
+  ))
+
+  rows <- which(model_data$district_code == district)
+  forecast_times <- as.numeric(model_data$window_start[rows])
+
+  # Count calls in [forecast start - 4 hours, forecast start).
+  recent_counts <- findInterval(
+    forecast_times,
+    call_times,
+    left.open = TRUE
+  ) - findInterval(
+    forecast_times - 4 * 60 * 60,
+    call_times,
+    left.open = TRUE
+  )
+
+  set(
+    model_data,
+    i = rows,
+    j = "recent_calls_4h",
+    value = as.integer(recent_counts)
+  )
+}
+
+# Omit observations without a complete four-hour demand lookback.
+model_data <- model_data[
+  window_start >= study_start + 4 * 60 * 60
+]
+
+model_data[, district := factor(district_code)]
+model_data[, weekday_category := factor(weekday)]
+model_data[, slot := factor(window_start_hour)]
+
+stopifnot(
+  !anyNA(model_data$window_start),
+  !anyNA(model_data$recent_calls_4h),
+  all(model_data$recent_calls_4h >= 0)
+)
+
+# Inspect the recent-demand predictor.
+model_data[, .(
+  observations = .N,
+  minimum_recent_calls = min(recent_calls_4h),
+  median_recent_calls = as.numeric(median(recent_calls_4h)),
+  maximum_recent_calls = max(recent_calls_4h)
+), by = window_hours]
+
+baseline_keys <- c(
+  "window_hours",
+  "district_code",
+  "weekday",
+  "window_start_hour"
+)
+
+# Fit both Poisson models and the historical baseline using identical rows.
+poisson_predictions <- rbindlist(lapply(
+  seq_len(nrow(test_schedule)),
+  function(i) {
+    test_begin <- test_schedule$test_start[i]
+    test_finish <- test_schedule$test_end[i]
+    training_cutoff <- test_begin - 1L
+
+    rbindlist(lapply(c(4L, 8L), function(hours) {
+      training <- model_data[
+        window_hours == hours & local_date < training_cutoff
+      ]
+
+      testing <- copy(model_data[
+        window_hours == hours &
+          local_date >= test_begin &
+          local_date <= test_finish
+      ])
+
+      # Model A: recurring district, weekday, and time-slot patterns.
+      fit_without_calls <- glm(
+        responses_over_10_minutes ~
+          district + weekday_category + slot,
+        family = poisson(link = "log"),
+        data = training
+      )
+
+      # Model B: the same structure, adding recent call volume.
+      fit_with_calls <- glm(
+        responses_over_10_minutes ~
+          district + weekday_category + slot + recent_calls_4h,
+        family = poisson(link = "log"),
+        data = training
+      )
+
+      if (!fit_without_calls$converged || !fit_with_calls$converged) {
+        stop(paste("Model did not converge:", test_begin, hours))
+      }
+
+      testing[, poisson_without_calls := as.numeric(
+        predict(fit_without_calls, newdata = testing, type = "response")
+      )]
+
+      testing[, poisson_with_calls := as.numeric(
+        predict(fit_with_calls, newdata = testing, type = "response")
+      )]
+
+      # Historical average for each district, weekday, and time slot.
+      historical_averages <- training[, .(
+        historical_prediction = mean(responses_over_10_minutes)
+      ), by = baseline_keys]
+
+      testing <- merge(
+        testing,
+        historical_averages,
+        by = baseline_keys,
+        all.x = TRUE,
+        sort = FALSE
+      )
+
+      testing[, test_month := test_schedule$month[i]]
+
+      testing[, .(
+        test_month,
+        window_hours,
+        district_code,
+        local_date,
+        window_start_hour,
+        recent_calls_4h,
+        actual_count = responses_over_10_minutes,
+        historical_prediction,
+        poisson_without_calls,
+        poisson_with_calls
+      )]
+    }))
+  }
+))
+
+prediction_fields <- c(
+  "historical_prediction",
+  "poisson_without_calls",
+  "poisson_with_calls"
+)
+
+stopifnot(
+  all(vapply(
+    poisson_predictions[, ..prediction_fields],
+    function(x) all(is.finite(x) & x >= 0),
+    logical(1)
+  ))
+)
+
+# Evaluate all three methods on the same observations.
+model_comparison_results <- melt(
+  poisson_predictions,
+  id.vars = c(
+    "test_month",
+    "window_hours",
+    "district_code",
+    "local_date",
+    "window_start_hour",
+    "recent_calls_4h",
+    "actual_count"
+  ),
+  measure.vars = prediction_fields,
+  variable.name = "method",
+  value.name = "predicted_count"
+)
+
+model_comparison_results[, method := factor(
+  method,
+  levels = prediction_fields,
+  labels = c(
+    "Historical average",
+    "Poisson without recent calls",
+    "Poisson with recent calls"
+  )
+)]
+
+# Positive error means overprediction; negative means underprediction.
+model_comparison_results[, error := predicted_count - actual_count]
+
+# Overall accuracy.
+model_accuracy <- model_comparison_results[, .(
+  test_observations = .N,
+  mean_actual_count = mean(actual_count),
+  mean_predicted_count = mean(predicted_count),
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(window_hours, method)]
+
+model_accuracy[order(window_hours, MAE)]
+
+# Accuracy by test month.
+monthly_model_accuracy <- model_comparison_results[, .(
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(test_month, window_hours, method)]
+
+monthly_model_accuracy[order(window_hours, test_month, method)]
+
+# Directly measure the change from adding recent call volume.
+# Positive percentages mean recent call volume improved accuracy.
+recent_call_comparison <- dcast(
+  model_accuracy[
+    method %in% c(
+      "Poisson without recent calls",
+      "Poisson with recent calls"
+    )
+  ],
+  window_hours ~ method,
+  value.var = c("MAE", "RMSE"),
+  sep = "_"
+)
+
+recent_call_comparison[, MAE_improvement_percent :=
+  100 * (
+    get("MAE_Poisson without recent calls") -
+      get("MAE_Poisson with recent calls")
+  ) / get("MAE_Poisson without recent calls")
+]
+
+recent_call_comparison[, RMSE_improvement_percent :=
+  100 * (
+    get("RMSE_Poisson without recent calls") -
+      get("RMSE_Poisson with recent calls")
+  ) / get("RMSE_Poisson without recent calls")
+]
+
+recent_call_comparison
+
+# Compact comparison of mean absolute error.
+mae_comparison <- dcast(
+  model_accuracy,
+  method ~ window_hours,
+  value.var = "MAE"
+)
+
+setnames(
+  mae_comparison,
+  c("method", "4", "8"),
+  c("Method", "Four-hour MAE", "Eight-hour MAE")
+)
+
+mae_comparison[, `:=`(
+  `Four-hour MAE` = round(`Four-hour MAE`, 3),
+  `Eight-hour MAE` = round(`Eight-hour MAE`, 3)
+)]
+
+mae_comparison
+```
+
+Adding recent call volume slightly improved the Poisson model. Mean absolute error fell by 0.42% for four-hour forecasts and 0.18% for eight-hour forecasts, although historical averages still performed better overall.
+
+Next, we will test whether recent response times provide additional information. For each district, we will calculate the median response time among valid, positive responses whose first unit arrived during the preceding four hours. This includes all severity levels and uses only responses completed before the forecast starts.
+
+We will add this predictor to the Poisson model that already includes recent call volume. If no eligible responses finished during the preceding four hours, we will flag that absence and fill the missing median using training data. Both models will be evaluated on the same observations.
+
+## Test whether recent completed response times improve forecasts
+
+```{r}
+# Work from the existing model dataset.
+response_model_data <- copy(model_data)
+
+# Include valid, positive responses at all severity levels.
+# Arrival time determines when the response duration becomes available.
+completed_responses <- demand_incidents[
+  response_time_eligible == TRUE &
+    INCIDENT_RESPONSE_SECONDS_QY > 0 &
+    !is.na(FIRST_ON_SCENE_DATETIME),
+  .(
+    district_code,
+    arrival_seconds = as.numeric(FIRST_ON_SCENE_DATETIME),
+    response_minutes = INCIDENT_RESPONSE_SECONDS_QY / 60
+  )
+]
+
+setorder(completed_responses, district_code, arrival_seconds)
+
+# Calculate each district/start-time feature once and reuse it
+# where four-hour and eight-hour forecasts share a start time.
+response_features <- unique(response_model_data[, .(
+  district_code,
+  window_start
+)])
+
+response_features[, recent_completed_responses := 0L]
+response_features[, recent_median_response_minutes := NA_real_]
+
+for (district in ordinary_district_codes) {
+  district_responses <- completed_responses[
+    district_code == district
+  ]
+
+  rows <- which(response_features$district_code == district)
+  forecast_times <- as.numeric(response_features$window_start[rows])
+
+  # Responses arriving in [forecast start - 4 hours, forecast start).
+  lower_positions <- findInterval(
+    forecast_times - 4 * 60 * 60,
+    district_responses$arrival_seconds,
+    left.open = TRUE
+  )
+
+  upper_positions <- findInterval(
+    forecast_times,
+    district_responses$arrival_seconds,
+    left.open = TRUE
+  )
+
+  completed_counts <- upper_positions - lower_positions
+
+  recent_medians <- vapply(seq_along(rows), function(j) {
+    if (completed_counts[j] == 0L) {
+      return(NA_real_)
+    }
+
+    positions <- seq.int(
+      lower_positions[j] + 1L,
+      upper_positions[j]
+    )
+
+    as.numeric(median(
+      district_responses$response_minutes[positions]
+    ))
+  }, numeric(1))
+
+  set(
+    response_features,
+    i = rows,
+    j = "recent_completed_responses",
+    value = as.integer(completed_counts)
+  )
+
+  set(
+    response_features,
+    i = rows,
+    j = "recent_median_response_minutes",
+    value = recent_medians
+  )
+}
+
+response_model_data <- merge(
+  response_model_data,
+  response_features,
+  by = c("district_code", "window_start"),
+  all.x = TRUE,
+  sort = FALSE
+)
+
+response_model_data[, no_recent_completed_responses :=
+  as.integer(recent_completed_responses == 0L)
+]
+
+stopifnot(
+  nrow(response_model_data) == nrow(model_data),
+  !anyNA(response_model_data$recent_completed_responses),
+  all(
+    is.na(response_model_data$recent_median_response_minutes) ==
+      (response_model_data$recent_completed_responses == 0L)
+  )
+)
+
+# Review availability of the new predictor.
+response_model_data[, .(
+  observations = .N,
+  percent_without_recent_responses = round(
+    100 * mean(no_recent_completed_responses == 1L), 2
+  ),
+  median_recent_response_minutes = median(
+    recent_median_response_minutes,
+    na.rm = TRUE
+  )
+), by = window_hours]
+
+# Fit the expanded model using the existing monthly evaluation schedule.
+response_model_predictions <- rbindlist(lapply(
+  seq_len(nrow(test_schedule)),
+  function(i) {
+    test_begin <- test_schedule$test_start[i]
+    test_finish <- test_schedule$test_end[i]
+    training_cutoff <- test_begin - 1L
+
+    rbindlist(lapply(c(4L, 8L), function(hours) {
+      training <- copy(response_model_data[
+        window_hours == hours & local_date < training_cutoff
+      ])
+
+      testing <- copy(response_model_data[
+        window_hours == hours &
+          local_date >= test_begin &
+          local_date <= test_finish
+      ])
+
+      # Estimate the replacement value using this training period only.
+      replacement_median <- median(
+        training$recent_median_response_minutes,
+        na.rm = TRUE
+      )
+
+      stopifnot(is.finite(replacement_median))
+
+      training[
+        is.na(recent_median_response_minutes),
+        recent_median_response_minutes := replacement_median
+      ]
+
+      testing[
+        is.na(recent_median_response_minutes),
+        recent_median_response_minutes := replacement_median
+      ]
+
+      fit <- glm(
+        responses_over_10_minutes ~
+          district +
+          weekday_category +
+          slot +
+          recent_calls_4h +
+          recent_median_response_minutes +
+          no_recent_completed_responses,
+        family = poisson(link = "log"),
+        data = training
+      )
+
+      if (!fit$converged) {
+        stop(paste("Model did not converge:", test_begin, hours))
+      }
+
+      testing[, predicted_count := as.numeric(
+        predict(fit, newdata = testing, type = "response")
+      )]
+
+      testing[, .(
+        test_month = test_schedule$month[i],
+        window_hours,
+        district_code,
+        local_date,
+        window_start_hour,
+        actual_count = responses_over_10_minutes,
+        predicted_count
+      )]
+    }))
+  }
+))
+
+stopifnot(
+  all(is.finite(response_model_predictions$predicted_count)),
+  all(response_model_predictions$predicted_count >= 0)
+)
+
+# Confirm the expanded model uses the same evaluation observations.
+comparison_keys <- c(
+  "test_month",
+  "window_hours",
+  "district_code",
+  "local_date",
+  "window_start_hour"
+)
+
+evaluation_check <- merge(
+  poisson_predictions[
+    , c(comparison_keys, "actual_count"), with = FALSE
+  ],
+  response_model_predictions[
+    , c(comparison_keys, "actual_count"), with = FALSE
+  ],
+  by = comparison_keys,
+  all = TRUE,
+  suffixes = c("_previous", "_new")
+)
+
+stopifnot(
+  nrow(evaluation_check) == nrow(poisson_predictions),
+  nrow(response_model_predictions) == nrow(poisson_predictions),
+  !anyNA(evaluation_check$actual_count_previous),
+  !anyNA(evaluation_check$actual_count_new),
+  all(
+    evaluation_check$actual_count_previous ==
+      evaluation_check$actual_count_new
+  )
+)
+
+# Combine the new predictions with the three previous methods.
+response_comparison_results <- rbindlist(list(
+  model_comparison_results[, .(
+    test_month,
+    window_hours,
+    district_code,
+    local_date,
+    window_start_hour,
+    actual_count,
+    method = as.character(method),
+    predicted_count
+  )],
+  response_model_predictions[, .(
+    test_month,
+    window_hours,
+    district_code,
+    local_date,
+    window_start_hour,
+    actual_count,
+    method = "Poisson with recent calls and response times",
+    predicted_count
+  )]
+))
+
+response_comparison_results[, error := predicted_count - actual_count]
+
+# Overall errors.
+response_model_accuracy <- response_comparison_results[, .(
+  test_observations = .N,
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(window_hours, method)]
+
+response_model_accuracy[order(window_hours, MAE)]
+
+# Check whether any improvement holds across months.
+monthly_response_accuracy <- response_comparison_results[, .(
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(test_month, window_hours, method)]
+
+monthly_response_accuracy[order(window_hours, test_month, method)]
+
+# Compact MAE comparison.
+response_mae_comparison <- dcast(
+  response_model_accuracy,
+  method ~ window_hours,
+  value.var = "MAE"
+)
+
+setnames(
+  response_mae_comparison,
+  c("method", "4", "8"),
+  c("Method", "Four-hour MAE", "Eight-hour MAE")
+)
+
+response_mae_comparison[, `:=`(
+  `Four-hour MAE` = round(`Four-hour MAE`, 3),
+  `Eight-hour MAE` = round(`Eight-hour MAE`, 3)
+)]
+
+response_mae_comparison
+```
+
+
+
+Adding recent median response time produced essentially no improvement over the Poisson model with recent call volume. Four-hour mean absolute error changed from 0.8933 to 0.8934, while eight-hour error increased from 1.3536 to 1.3547. Historical averages remained the most accurate method overall.
+
+Next, we will fit random forest regression models using the same predictors and outcome. Random forests can learn relationships that vary across districts and time slots, including nonlinear relationships with recent call activity. We will retain both forecast lengths and use the same training dates and evaluation observations as the previous models.
+
+This initial comparison uses fixed model settings without tuning. The monthly evaluation periods are being used to develop the approach; a final assessment will require fresh dates.
+
+
+
+## Compare random forest forecasts with Poisson and historical averages
+
+```{r}
+library(ranger)
+
+# Reuse the dataset containing recent call volume and response-time features.
+# Missing recent response-time medians will be filled separately within
+# each training period, using only that period's data.
+forest_data <- copy(response_model_data)
+
+# Fit one forest for each forecast length and monthly evaluation period.
+forest_predictions <- rbindlist(lapply(
+  seq_len(nrow(test_schedule)),
+  function(i) {
+    test_begin <- test_schedule$test_start[i]
+    test_finish <- test_schedule$test_end[i]
+    training_cutoff <- test_begin - 1L
+
+    rbindlist(lapply(c(4L, 8L), function(hours) {
+      training <- copy(forest_data[
+        window_hours == hours & local_date < training_cutoff
+      ])
+
+      testing <- copy(forest_data[
+        window_hours == hours &
+          local_date >= test_begin &
+          local_date <= test_finish
+      ])
+
+      replacement_median <- median(
+        training$recent_median_response_minutes,
+        na.rm = TRUE
+      )
+
+      stopifnot(is.finite(replacement_median))
+
+      training[
+        is.na(recent_median_response_minutes),
+        recent_median_response_minutes := replacement_median
+      ]
+
+      testing[
+        is.na(recent_median_response_minutes),
+        recent_median_response_minutes := replacement_median
+      ]
+
+      # Initial settings for a manageable first comparison.
+      # A numeric outcome makes this a regression forest.
+      fit <- ranger(
+        responses_over_10_minutes ~
+          district +
+          weekday_category +
+          slot +
+          recent_calls_4h +
+          recent_median_response_minutes +
+          no_recent_completed_responses,
+        data = as.data.frame(training),
+        num.trees = 300,
+        mtry = 3,
+        min.node.size = 20,
+        max.depth = 15,
+        respect.unordered.factors = "order",
+        num.threads = 2,
+        seed = 2025 + i * 10L + hours
+      )
+
+      testing[, predicted_count := as.numeric(
+        predict(fit, data = as.data.frame(testing))$predictions
+      )]
+
+      testing[, .(
+        test_month = test_schedule$month[i],
+        window_hours,
+        district_code,
+        local_date,
+        window_start_hour,
+        actual_count = responses_over_10_minutes,
+        predicted_count
+      )]
+    }))
+  }
+))
+
+# Verify that the forest uses the same evaluation observations.
+comparison_keys <- c(
+  "test_month",
+  "window_hours",
+  "district_code",
+  "local_date",
+  "window_start_hour"
+)
+
+stopifnot(
+  anyDuplicated(forest_predictions, by = comparison_keys) == 0L,
+  nrow(forest_predictions) == nrow(response_model_predictions),
+  all(is.finite(forest_predictions$predicted_count)),
+  all(forest_predictions$predicted_count >= 0)
+)
+
+forest_evaluation_check <- merge(
+  response_model_predictions[
+    , c(comparison_keys, "actual_count"), with = FALSE
+  ],
+  forest_predictions[
+    , c(comparison_keys, "actual_count"), with = FALSE
+  ],
+  by = comparison_keys,
+  all = TRUE,
+  suffixes = c("_previous", "_forest")
+)
+
+stopifnot(
+  nrow(forest_evaluation_check) == nrow(forest_predictions),
+  !anyNA(forest_evaluation_check$actual_count_previous),
+  !anyNA(forest_evaluation_check$actual_count_forest),
+  all(
+    forest_evaluation_check$actual_count_previous ==
+      forest_evaluation_check$actual_count_forest
+  )
+)
+
+# Add forest predictions to the existing model comparisons.
+forest_comparison_results <- rbindlist(list(
+  response_comparison_results[, .(
+    test_month,
+    window_hours,
+    district_code,
+    local_date,
+    window_start_hour,
+    actual_count,
+    method = as.character(method),
+    predicted_count
+  )],
+  forest_predictions[, .(
+    test_month,
+    window_hours,
+    district_code,
+    local_date,
+    window_start_hour,
+    actual_count,
+    method = "Random forest with recent calls and response times",
+    predicted_count
+  )]
+))
+
+forest_comparison_results[, error := predicted_count - actual_count]
+
+# Overall accuracy.
+forest_model_accuracy <- forest_comparison_results[, .(
+  test_observations = .N,
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(window_hours, method)]
+
+forest_model_accuracy[order(window_hours, MAE)]
+
+# Accuracy by month.
+monthly_forest_accuracy <- forest_comparison_results[, .(
+  MAE = mean(abs(error)),
+  RMSE = sqrt(mean(error^2)),
+  mean_error = mean(error)
+), by = .(test_month, window_hours, method)]
+
+monthly_forest_accuracy[order(window_hours, test_month, method)]
+
+# Compact comparison using the same metric as previous sections.
+forest_mae_comparison <- dcast(
+  forest_model_accuracy,
+  method ~ window_hours,
+  value.var = "MAE"
+)
+
+setnames(
+  forest_mae_comparison,
+  c("method", "4", "8"),
+  c("Method", "Four-hour MAE", "Eight-hour MAE")
+)
+
+forest_mae_comparison[, `:=`(
+  `Four-hour MAE` = round(`Four-hour MAE`, 3),
+  `Eight-hour MAE` = round(`Eight-hour MAE`, 3)
+)]
+
+forest_mae_comparison
+```
+
+
+The random forest improved on the Poisson models and achieved approximately the same mean absolute error as historical averages. For four-hour forecasts, its mean absolute error was 0.8823 responses per district-window, compared with 0.8811 for the historical baseline. For eight-hour forecasts, both methods had an error of approximately 1.3253.
+
+The random forest slightly reduced four-hour RMSE, from 1.2498 to 1.2413, and reduced overall underprediction at both forecast lengths. Its mean absolute error was lower than the historical baseline in three of nine evaluation months for four-hour forecasts and five of nine months for eight-hour forecasts.
+
+These initial results show that a random forest using district, weekday, time slot, recent call volume, and recent response-time information can approximately match historical-average accuracy. They do not yet establish a meaningful improvement over that baseline. Further work will examine whether additional predictors, including 511 disruptions and weather, improve accuracy. These comparisons are guiding model development; the final assessment will require a separate period of data.
