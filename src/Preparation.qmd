@@ -1,0 +1,512 @@
+---
+title: "EMS Preparation: four-hour forecasts, 2024–2025"
+format: html
+execute:
+  warning: true
+  message: false
+---
+
+NYC EMS incident records are cleaned and aggregated by ordinary community district and forecast window for 2024–2025. The processed datasets contain outcomes, recent-activity predictors, calendar variables, and quality flags for four-hour forecasts. The predictor reference and codebook define all 13 available model inputs. Predictor selection for individual models is documented in the modeling notebook.
+
+## 1. Import and validate the incident file
+
+Paths are relative to the project: run from the repository root or its src folder. Shared sources remain in data/raw; processed datasets and codebooks are saved in EMS/processed; diagnostic checks are displayed within this notebook. Required R packages: data.table and sf.
+
+The processing sequence carries forward the final rules from the exploratory EMS notebook. Findings are recalculated on the combined file. This reduced download contains eight fields: dispatch/activation times, travel duration, dispositions, and special-event flags from the original wider file are not available, so their earlier diagnostic checks cannot be repeated here.
+
+```{r}
+library(data.table)
+library(sf)
+
+find_repository_root <- function(start = getwd()) {
+  path <- normalizePath(start, mustWork = TRUE)
+  repeat {
+    if (all(dir.exists(file.path(path, c("src", "data", "EMS"))))) return(path)
+    parent <- dirname(path)
+    if (identical(parent, path)) stop("Run from the repository root or a folder inside it.")
+    path <- parent
+  }
+}
+project_directory <- find_repository_root()
+raw_directory <- file.path(project_directory, "data", "raw")
+workflow_directory <- file.path(project_directory, "EMS")
+processed_directory <- file.path(workflow_directory, "processed")
+dir.create(processed_directory, recursive = TRUE, showWarnings = FALSE)
+local_timezone <- "America/New_York"
+lookback_seconds <- 4 * 60 * 60
+study_start <- as.POSIXct("2024-01-01 00:00:00", tz = local_timezone)
+study_end <- as.POSIXct("2026-01-01 00:00:00", tz = local_timezone)
+lookback_start <- study_start - lookback_seconds
+response_threshold_seconds <- 600
+
+required_fields <- c(
+  "INCIDENT_ID", "INCIDENT_DATETIME", "INITIAL_SEVERITY_LEVEL_CODE",
+  "FIRST_ON_SCENE_DATETIME", "VALID_INCIDENT_RSPNS_TIME_INDC",
+  "INCIDENT_RESPONSE_SECONDS_QY", "BOROUGH", "COMMUNITYDISTRICT"
+)
+input_path <- file.path(raw_directory, "EMS_Incident_Dispatch_Data_2024_25.csv")
+header <- names(fread(input_path, nrows = 0L))
+if (!all(required_fields %in% header)) {
+  stop("Missing required fields: ", paste(setdiff(required_fields, header), collapse = ", "))
+}
+# Read as text first so IDs, missing values, and comma-separated durations
+# receive explicit and reproducible handling.
+ems <- fread(input_path, select = required_fields, colClasses = "character",
+  na.strings = c("", "NA"))
+ems[, (required_fields) := lapply(.SD, trimws), .SDcols = required_fields]
+ems[, (required_fields) := lapply(.SD, function(x) {
+  x[x == ""] <- NA_character_
+  x
+}), .SDcols = required_fields]
+
+raw_rows <- nrow(ems)
+exact_duplicate_rows <- sum(duplicated(ems))
+ems <- unique(ems)
+if (anyNA(ems$INCIDENT_ID) || anyDuplicated(ems$INCIDENT_ID)) {
+  stop("Missing or conflicting duplicate incident IDs require review.")
+}
+
+for (field in c("INCIDENT_DATETIME", "FIRST_ON_SCENE_DATETIME")) {
+  original <- ems[[field]]
+  parsed <- as.POSIXct(original, format = "%m/%d/%Y %I:%M:%S %p", tz = local_timezone)
+  if (any(!is.na(original) & is.na(parsed))) stop("Unparsed timestamps in ", field)
+  set(ems, j = field, value = parsed)
+}
+for (field in c("INITIAL_SEVERITY_LEVEL_CODE", "INCIDENT_RESPONSE_SECONDS_QY")) {
+  original <- ems[[field]]
+  parsed <- as.numeric(gsub(",", "", original, fixed = TRUE))
+  if (any(!is.na(original) & is.na(parsed))) stop("Unparsed numeric values in ", field)
+  set(ems, j = field, value = parsed)
+}
+stopifnot(!anyNA(ems$INCIDENT_DATETIME))
+missingness <- data.table(field = names(ems),
+  missing_records = vapply(ems, function(x) sum(is.na(x)), integer(1)))
+missingness[, missing_percent := round(100 * missing_records / nrow(ems), 2)]
+missingness[order(-missing_records)]
+expected_dates <- seq(as.Date("2024-01-01"), as.Date("2025-12-31"), by = "day")
+observed_dates <- unique(as.Date(ems$INCIDENT_DATETIME, tz = local_timezone))
+stopifnot(all(expected_dates %in% observed_dates))
+monthly_coverage <- ems[, .(incidents = .N), by = .(
+  month = format(INCIDENT_DATETIME, "%Y-%m", tz = local_timezone))]
+monthly_coverage[order(month)]
+ems[, VALID_INCIDENT_RSPNS_TIME_INDC := toupper(VALID_INCIDENT_RSPNS_TIME_INDC)]
+
+import_checks <- data.table(
+  imported_rows = raw_rows,
+  exact_duplicates_removed = exact_duplicate_rows,
+  unique_incidents = nrow(ems),
+  first_incident_local = format(min(ems$INCIDENT_DATETIME), tz = local_timezone),
+  last_incident_local = format(max(ems$INCIDENT_DATETIME), tz = local_timezone)
+)
+import_checks
+
+# A few seconds after the requested start is normal: there need not be a call
+# at the exact boundary. These checks detect grossly incomplete downloads.
+stopifnot(
+  min(ems$INCIDENT_DATETIME) < study_start,
+  min(ems$INCIDENT_DATETIME) < lookback_start + 60 * 60,
+  max(ems$INCIDENT_DATETIME) >= study_end - 24 * 60 * 60
+)
+ems[, .(incidents = .N), by = .(
+  year = as.integer(format(INCIDENT_DATETIME, "%Y", tz = local_timezone))
+)][order(year)]
+```
+
+### Findings and decision: import integrity
+
+The imported file contains `r format(raw_rows, big.mark=",")` records; `r exact_duplicate_rows` exact duplicate rows were removed. Nonmissing, unique incident IDs and coverage of all 731 study dates are required before further processing. Missing values are retained and handled according to the purpose of each variable, rather than removing every incomplete incident. Comma-separated durations are explicitly converted to numbers.
+
+The source timestamps have no UTC offset. They are interpreted in NYC local time. Repeated fall-back-hour timestamps cannot be disambiguated from these fields alone. Four-hour local-clock window boundaries remain unique; elapsed-hour lookbacks near that transition retain this source limitation.
+
+## 2. Check geography and define response eligibility
+
+Calls with ordinary community district codes and consistent borough labels form the demand sample, regardless of response-time availability. High-priority outcomes use initial severity codes 1–3, the source response-time validity flag, and a recorded response duration greater than ten minutes. This is a research cutoff, not a universal clinical standard. Zero/missing/invalid durations do not contribute to response-time outcomes or medians. Positive extreme durations remain included because a long recorded duration alone does not establish that a record is invalid.
+
+```{r}
+ordinary_district_codes <- c(
+  sprintf("1%02d", 1:12), sprintf("2%02d", 1:12),
+  sprintf("3%02d", 1:18), sprintf("4%02d", 1:14), sprintf("5%02d", 1:3)
+)
+boundaries <- fread(file.path(raw_directory, "Community_Districts.csv"),
+  colClasses = list(character = "BoroCd"))
+stopifnot(all(ordinary_district_codes %in% boundaries$BoroCd))
+borough_prefixes <- c(
+  MANHATTAN = "1", BRONX = "2", BROOKLYN = "3", QUEENS = "4",
+  "RICHMOND / STATEN ISLAND" = "5", "STATEN ISLAND" = "5"
+)
+ems[, district_code := COMMUNITYDISTRICT]
+ems[, expected_prefix := unname(borough_prefixes[toupper(BOROUGH)])]
+ems[, geography_status := fcase(
+  is.na(district_code), "Missing district",
+  !(district_code %in% boundaries$BoroCd), "Unmatched district code",
+  !(district_code %in% ordinary_district_codes), "Mapped special area",
+  is.na(expected_prefix), "Unknown borough",
+  substr(district_code, 1, 1) != expected_prefix, "Borough mismatch",
+  default = "Eligible"
+)]
+ems[, high_priority := INITIAL_SEVERITY_LEVEL_CODE %in% 1:3]
+ems[, valid_positive_response :=
+  !is.na(VALID_INCIDENT_RSPNS_TIME_INDC) &
+  VALID_INCIDENT_RSPNS_TIME_INDC == "Y" &
+  !is.na(INCIDENT_RESPONSE_SECONDS_QY) & INCIDENT_RESPONSE_SECONDS_QY > 0
+]
+ems[, incident_local_date := as.Date(INCIDENT_DATETIME, tz = local_timezone)]
+geography_checks <- ems[, .(incidents = .N), by = .(
+  year = as.integer(format(incident_local_date, "%Y")), geography_status
+)]
+geography_checks[order(year, geography_status)]
+response_checks <- ems[, .(
+  incidents = .N,
+  high_priority_calls = sum(high_priority),
+  valid_positive_responses = sum(valid_positive_response),
+  zero_durations = sum(INCIDENT_RESPONSE_SECONDS_QY == 0, na.rm = TRUE),
+  durations_over_120_minutes = sum(INCIDENT_RESPONSE_SECONDS_QY > 7200, na.rm = TRUE),
+  arrival_before_call = sum(FIRST_ON_SCENE_DATETIME < INCIDENT_DATETIME, na.rm = TRUE)
+), by = .(year = as.integer(format(incident_local_date, "%Y")))]
+response_checks
+
+demand_incidents <- ems[
+  geography_status == "Eligible" &
+    INCIDENT_DATETIME >= lookback_start & INCIDENT_DATETIME < study_end
+]
+stopifnot(setequal(unique(demand_incidents$district_code), ordinary_district_codes))
+# Only response durations already observable by forecast start can be predictors.
+completed_responses <- demand_incidents[
+  valid_positive_response & !is.na(FIRST_ON_SCENE_DATETIME) &
+    FIRST_ON_SCENE_DATETIME >= INCIDENT_DATETIME,
+  .(district_code, arrival_seconds = as.numeric(FIRST_ON_SCENE_DATETIME),
+    response_minutes = INCIDENT_RESPONSE_SECONDS_QY / 60, high_priority)
+]
+```
+
+### Findings and decision: geography and response duration
+
+The geography table distinguishes ordinary districts, missing assignments, unmatched codes, mapped special areas, unknown boroughs, and borough conflicts separately by year. The eligible sample contains `r format(geography_checks[year == 2024 & geography_status == "Eligible", incidents], big.mark=",")` incidents in 2024 and `r format(geography_checks[year == 2025 & geography_status == "Eligible", incidents], big.mark=",")` in 2025. Eligible calls require an ordinary district and a matching borough; excluded geographic records cannot be assigned reliably to the district-level outcomes. All severity levels remain available for demand counts, including calls whose response duration is unusable.
+
+A source-valid positive duration is required for response summaries. Zero durations are omitted from those summaries but their incidents remain in demand counts. Extreme positive durations are reviewed rather than automatically removed. Source-valid high-priority durations over 600 seconds define the outcome. Arrival timestamps are additionally required and must not precede receipt when constructing response-history predictors; the arrival requirement does not independently redefine outcome eligibility.
+
+```{r}
+validity_checks <- ems[, .(
+  records = .N,
+  missing_duration = sum(is.na(INCIDENT_RESPONSE_SECONDS_QY)),
+  zero_duration = sum(INCIDENT_RESPONSE_SECONDS_QY == 0, na.rm = TRUE),
+  negative_duration = sum(INCIDENT_RESPONSE_SECONDS_QY < 0, na.rm = TRUE),
+  duration_over_120_minutes = sum(INCIDENT_RESPONSE_SECONDS_QY > 7200, na.rm = TRUE)
+), by = .(year = as.integer(format(incident_local_date, "%Y")),
+  validity_flag = VALID_INCIDENT_RSPNS_TIME_INDC)]
+validity_checks[order(year, validity_flag)]
+severity_checks <- ems[, .(records = .N), by = .(
+  year = as.integer(format(incident_local_date, "%Y")), INITIAL_SEVERITY_LEVEL_CODE)]
+severity_checks[order(year, INITIAL_SEVERITY_LEVEL_CODE)]
+duration_checks <- ems[valid_positive_response == TRUE, .(
+  responses = .N,
+  median_minutes = median(INCIDENT_RESPONSE_SECONDS_QY) / 60,
+  p99_minutes = as.numeric(quantile(INCIDENT_RESPONSE_SECONDS_QY, .99)) / 60,
+  max_minutes = max(INCIDENT_RESPONSE_SECONDS_QY) / 60
+), by = .(year = as.integer(format(incident_local_date, "%Y")))]
+duration_checks
+# Compare the source duration with the timestamp interval without silently
+# substituting one definition for the other.
+timestamp_checks <- ems[valid_positive_response & !is.na(FIRST_ON_SCENE_DATETIME), .(
+  responses = .N,
+  arrival_before_call = sum(FIRST_ON_SCENE_DATETIME < INCIDENT_DATETIME),
+  duration_difference_over_1_second = sum(abs(
+    as.numeric(difftime(FIRST_ON_SCENE_DATETIME, INCIDENT_DATETIME, units = "secs")) -
+      INCIDENT_RESPONSE_SECONDS_QY) > 1)
+), by = .(year = as.integer(format(incident_local_date, "%Y")))]
+timestamp_checks
+```
+
+The reported duration remains the outcome variable; timestamp discrepancies are documented in the checks above. The ten-minute cutoff is a provisional operational research definition, not a claim that every response above it violates a clinical standard. Initial severity codes 1–3 define high priority; missing severity is not assigned to that group.
+
+## 3. Create the complete four-hour district grid and outcomes
+
+Calls belong to outcomes according to incident receipt time, even when arrival occurs later. Windows start at 00:00, 04:00, 08:00, 12:00, 16:00, and 20:00 NYC time. All 59 districts are represented in every window, including windows without calls. Outcomes and descriptive counts below are future-window information and must not be supplied as predictors.
+
+```{r}
+study_dates <- seq(as.Date("2024-01-01"), as.Date("2025-12-31"), by = "day")
+ems_4h <- CJ(district_code = ordinary_district_codes, local_date = study_dates,
+  window_start_hour = seq.int(0L, 20L, by = 4L))
+ems_4h[, window_start := as.POSIXct(
+  paste(local_date, sprintf("%02d:00:00", window_start_hour)),
+  format = "%Y-%m-%d %H:%M:%S", tz = local_timezone)]
+ems_4h[, window_end := as.POSIXct(
+  paste(local_date + as.integer(window_start_hour == 20L),
+    sprintf("%02d:00:00", (window_start_hour + 4L) %% 24L)),
+  format = "%Y-%m-%d %H:%M:%S", tz = local_timezone)]
+ems_4h[, `:=`(
+  window_hours = 4L,
+  actual_window_hours = as.numeric(difftime(window_end, window_start, units = "hours")),
+  year = as.integer(format(local_date, "%Y")),
+  weekday = as.integer(format(local_date, "%u"))
+)]
+ems_4h[, clock_change_window := actual_window_hours != 4]
+window_calls <- demand_incidents[INCIDENT_DATETIME >= study_start,
+  .(district_code, local_date = incident_local_date,
+    window_start_hour = as.integer(floor(as.integer(format(
+      INCIDENT_DATETIME, "%H", tz = local_timezone)) / 4) * 4),
+    high_priority, valid_positive_response,
+    delayed = high_priority & valid_positive_response &
+      !is.na(INCIDENT_RESPONSE_SECONDS_QY) &
+      INCIDENT_RESPONSE_SECONDS_QY > response_threshold_seconds)]
+window_counts <- window_calls[, .(
+  all_calls = .N,
+  high_priority_calls = sum(high_priority),
+  valid_high_priority_responses = sum(high_priority & valid_positive_response),
+  responses_over_10_minutes = sum(delayed)
+), by = .(district_code, local_date, window_start_hour)]
+ems_4h <- merge(ems_4h, window_counts,
+  by = c("district_code", "local_date", "window_start_hour"), all.x = TRUE)
+count_fields <- c("all_calls", "high_priority_calls", "valid_high_priority_responses",
+  "responses_over_10_minutes")
+for (field in count_fields) set(ems_4h, which(is.na(ems_4h[[field]])), field, 0L)
+stopifnot(
+  nrow(ems_4h) == 59L * length(study_dates) * 6L,
+  sum(ems_4h$all_calls) == nrow(window_calls),
+  sum(ems_4h$responses_over_10_minutes) == sum(window_calls$delayed)
+)
+```
+
+## 4. Construct predictors from the preceding four elapsed hours
+
+### Predictor reference
+
+All activity summaries use the four elapsed hours immediately before forecast start. District, weekday, and slot are categorical model inputs derived from their source fields. The preparation data contains all features below; individual model specifications select which to use.
+
+| Predictor | Source field | Definition |
+|---|---|---|
+| district | district_code | Community district as a categorical variable; construct factor in modeling. |
+| weekday_category | weekday | ISO weekday as a categorical variable (Monday=1); construct factor in modeling. |
+| slot | window_start_hour | Local forecast-start hour as a categorical time slot: 0, 4, 8, 12, 16, or 20. |
+| recent_calls_4h | recent_calls_4h | All-severity calls received in district during preceding four elapsed hours. |
+| recent_median_response_minutes | recent_median_response_minutes | Median valid positive response minutes for all-severity arrivals in preceding four elapsed hours; NA if none. |
+| no_recent_completed_responses | no_recent_completed_responses | 1 if no eligible district arrivals contribute to recent response median. |
+| neighboring_calls_4h | neighboring_calls_4h | All-severity calls received in shared-line neighboring districts during preceding four elapsed hours. |
+| no_geographic_neighbors | no_geographic_neighbors | 1 when district has no shared-line geographic neighbors. |
+| recent_high_priority_calls_4h | recent_high_priority_calls_4h | Initial severity 1-3 calls received in district during preceding four elapsed hours. |
+| recent_high_priority_delays_4h | recent_high_priority_delays_4h | Initial severity 1-3, source-valid responses >600 seconds whose first unit arrived in district during preceding four elapsed hours. |
+| neighboring_high_priority_delays_4h | neighboring_high_priority_delays_4h | Same delayed high-priority arrival count, pooled across neighboring districts during preceding four elapsed hours. |
+| neighboring_median_response_minutes | neighboring_median_response_minutes | Median valid positive response minutes for individual arrivals in neighboring districts during preceding four elapsed hours, all severities; NA if none. |
+| no_neighboring_completed_responses | no_neighboring_completed_responses | 1 if no eligible neighboring arrivals contribute to neighboring median. |
+
+
+The lookback is [window_start minus four hours, window_start). Call-volume predictors use receipt times across all severities. Recent response medians use arrivals during that interval, also across all severities. Missing medians remain missing; imputation must later be learned from training data only. Counts of completed responses are exported for context, not automatically designated model predictors.
+
+```{r}
+# Boundary tests: include the lower limit and exclude the upper limit.
+count_in_lookback <- function(sorted_times, starts) {
+  as.integer(findInterval(starts, sorted_times, left.open = TRUE) -
+    findInterval(starts - lookback_seconds, sorted_times, left.open = TRUE))
+}
+stopifnot(count_in_lookback(c(0, 1, 14399, 14400), 14400) == 3L)
+
+ems_4h[, `:=`(recent_calls_4h = 0L, recent_completed_responses = 0L,
+  recent_median_response_minutes = NA_real_)]
+for (district in ordinary_district_codes) {
+  rows <- which(ems_4h$district_code == district)
+  starts <- as.numeric(ems_4h$window_start[rows])
+  calls <- sort(as.numeric(demand_incidents[district_code == district, INCIDENT_DATETIME]))
+  responses <- completed_responses[district_code == district][order(arrival_seconds)]
+  lower <- findInterval(starts - lookback_seconds, responses$arrival_seconds, left.open = TRUE)
+  upper <- findInterval(starts, responses$arrival_seconds, left.open = TRUE)
+  medians <- vapply(seq_along(starts), function(j) {
+    if (upper[j] == lower[j]) return(NA_real_)
+    median(responses$response_minutes[seq.int(lower[j] + 1L, upper[j])])
+  }, numeric(1))
+  set(ems_4h, rows, "recent_calls_4h", count_in_lookback(calls, starts))
+  set(ems_4h, rows, "recent_completed_responses", as.integer(upper - lower))
+  set(ems_4h, rows, "recent_median_response_minutes", medians)
+}
+ems_4h[, no_recent_completed_responses := as.integer(recent_completed_responses == 0L)]
+
+# Shared line segments count as adjacency; point-only contact does not.
+district_shapes <- st_as_sf(boundaries[BoroCd %in% ordinary_district_codes],
+  wkt = "the_geom", crs = 4326)
+district_shapes <- st_transform(st_make_valid(district_shapes), 2263)
+stopifnot(nrow(district_shapes) == 59L, !anyDuplicated(district_shapes$BoroCd))
+neighbor_indices <- st_relate(district_shapes, pattern = "F***1****")
+neighbor_pairs <- rbindlist(lapply(seq_len(nrow(district_shapes)), function(i) {
+  data.table(district_code = rep(district_shapes$BoroCd[i], length(neighbor_indices[[i]])),
+    neighbor_district = district_shapes$BoroCd[neighbor_indices[[i]]])
+}))
+reverse_pairs <- neighbor_pairs[, .(district_code = neighbor_district,
+  neighbor_district = district_code)]
+stopifnot(
+  all(neighbor_pairs$district_code != neighbor_pairs$neighbor_district),
+  nrow(neighbor_pairs[!reverse_pairs, on = .(district_code, neighbor_district)]) == 0L
+)
+ems_4h[, `:=`(number_of_neighbors = 0L, neighboring_calls_4h = 0L)]
+for (district in ordinary_district_codes) {
+  neighbors <- neighbor_pairs[district_code == district, neighbor_district]
+  rows <- which(ems_4h$district_code == district)
+  starts <- as.numeric(ems_4h$window_start[rows])
+  calls <- sort(as.numeric(demand_incidents[district_code %in% neighbors, INCIDENT_DATETIME]))
+  set(ems_4h, rows, "number_of_neighbors", as.integer(length(neighbors)))
+  set(ems_4h, rows, "neighboring_calls_4h", count_in_lookback(calls, starts))
+}
+ems_4h[, no_geographic_neighbors := as.integer(number_of_neighbors == 0L)]
+
+# Construct severity-specific and neighboring-response features.
+# All use the preceding four elapsed hours.
+ems_4h[, `:=`(
+  recent_high_priority_calls_4h = 0L,
+  recent_high_priority_delays_4h = 0L,
+  neighboring_high_priority_delays_4h = 0L,
+  neighboring_completed_responses = 0L,
+  neighboring_median_response_minutes = NA_real_
+)]
+for (district in ordinary_district_codes) {
+  rows <- which(ems_4h$district_code == district)
+  starts <- as.numeric(ems_4h$window_start[rows])
+  urgent_calls <- sort(as.numeric(demand_incidents[
+    district_code == district & high_priority, INCIDENT_DATETIME]))
+  urgent_delays <- sort(completed_responses[
+    district_code == district & high_priority & response_minutes > 10, arrival_seconds])
+  neighbors <- neighbor_pairs[district_code == district, neighbor_district]
+  neighbor_delays <- sort(completed_responses[
+    district_code %in% neighbors & high_priority & response_minutes > 10, arrival_seconds])
+  responses <- completed_responses[district_code %in% neighbors][order(arrival_seconds)]
+  lower <- findInterval(starts - lookback_seconds, responses$arrival_seconds, left.open = TRUE)
+  upper <- findInterval(starts, responses$arrival_seconds, left.open = TRUE)
+  medians <- vapply(seq_along(starts), function(j) {
+    if (lower[j] == upper[j]) return(NA_real_)
+    median(responses$response_minutes[seq.int(lower[j] + 1L, upper[j])])
+  }, numeric(1))
+  set(ems_4h, rows, "recent_high_priority_calls_4h", count_in_lookback(urgent_calls, starts))
+  set(ems_4h, rows, "recent_high_priority_delays_4h", count_in_lookback(urgent_delays, starts))
+  set(ems_4h, rows, "neighboring_high_priority_delays_4h", count_in_lookback(neighbor_delays, starts))
+  set(ems_4h, rows, "neighboring_completed_responses", as.integer(upper - lower))
+  set(ems_4h, rows, "neighboring_median_response_minutes", medians)
+}
+ems_4h[, no_neighboring_completed_responses := as.integer(neighboring_completed_responses == 0L)]
+stopifnot(
+  all(ems_4h$recent_high_priority_calls_4h <= ems_4h$recent_calls_4h),
+  all(ems_4h$recent_high_priority_delays_4h <= ems_4h$recent_completed_responses),
+  all(ems_4h$neighboring_high_priority_delays_4h <= ems_4h$neighboring_completed_responses),
+  all(is.na(ems_4h$neighboring_median_response_minutes) ==
+    (ems_4h$no_neighboring_completed_responses == 1L))
+)
+```
+
+### Findings and decision: predictor availability
+
+Call-volume features are calculated both across all severities and for high-priority calls specifically. Recent delay counts use response arrivals in the lookback interval, not eventual response outcomes for calls still waiting at forecast start. Neighboring response medians pool individual responses, rather than average district medians. A missing recent median is kept as NA with an explicit absence indicator; any imputation belongs in the modeling workflow and must use training data only.
+
+Neighboring districts share a boundary segment; point-only contact is excluded. A district with no geographic neighbors receives zero neighboring activity and an explicit no-neighbor indicator. This definition is geographic, not a guarantee of road connectivity or shared ambulance resources.
+
+The initial four-hour response lookback is left-censored: responses arriving after 20:00 on December 31, 2023 can originate from calls received before the download begins. The call-volume lookback is covered, but those older calls' arrivals are unavailable. The first window is flagged for optional exclusion during modeling. Published district boundaries are held fixed across both years. Geographic adjacency does not establish road access or ambulance resource sharing.
+
+## 5. Assemble and save district-window datasets
+
+Each row represents a district and a forecast window; all future-window outcome counts are kept separate from recent-activity predictors. The year field supports later assignment of 2024 training and 2025 evaluation observations. Sample assignment, model choice, and validation remain in the modeling notebook. The leap year 2024 supplies 366 days; 2025 supplies 365 days. All six local-clock windows per day are retained, including zero-count observations.
+
+The outcome window covers the next four local-clock hours; recent-activity predictors cover the preceding four elapsed hours. Missing response medians remain missing until imputation is fitted on a training sample. No outcome-window counts should be used as predictors.
+
+```{r}
+ems_model_data <- copy(ems_4h)
+ems_model_data[, `:=`(
+  first_window_left_censored = window_start == study_start,
+  lookback_start = window_start - lookback_seconds
+)]
+setorder(ems_model_data, window_start, district_code)
+stopifnot(
+  all(ems_model_data$window_hours == 4L),
+  nrow(ems_model_data) == 59L * length(study_dates) * 6L,
+  !anyDuplicated(ems_model_data, by = c("district_code", "window_start")),
+  !anyNA(ems_model_data$recent_calls_4h),
+  !anyNA(ems_model_data$neighboring_calls_4h),
+  all(is.na(ems_model_data$recent_median_response_minutes) ==
+    (ems_model_data$no_recent_completed_responses == 1L))
+)
+for (field in count_fields) {
+  stopifnot(sum(ems_model_data[[field]]) == sum(ems_4h[[field]]))
+}
+
+model_data_checks <- ems_model_data[, .(
+  observations = .N, days = uniqueN(local_date), districts = uniqueN(district_code),
+  total_calls = sum(all_calls),
+  total_high_priority_calls = sum(high_priority_calls),
+  total_delays = sum(responses_over_10_minutes)
+), by = .(year, window_hours)]
+model_data_checks[order(year, window_hours)]
+stopifnot(
+  model_data_checks[year == 2024L, observations] == 59L * 366L * 6L,
+  model_data_checks[year == 2025L, observations] == 59L * 365L * 6L
+)
+
+# RDS preserves Date/POSIXct types for the modeling notebook.
+model_data_path <- file.path(processed_directory, "ems_2024_2025_model_data.rds")
+saveRDS(ems_model_data, model_data_path)
+roundtrip <- readRDS(model_data_path)
+stopifnot(identical(names(roundtrip), names(ems_model_data)),
+  all(vapply(names(ems_model_data), function(field) {
+    identical(roundtrip[[field]], ems_model_data[[field]])
+  }, logical(1))))
+rm(roundtrip)
+
+# CSV version has explicit UTC timestamps for use outside R.
+model_csv <- copy(ems_model_data)
+for (field in c("window_start", "window_end", "lookback_start")) {
+  set(model_csv, j = field,
+    value = format(model_csv[[field]], "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"))
+}
+fwrite(model_csv, file.path(processed_directory, "ems_2024_2025_model_data.csv"), na = "NA")
+
+predictor_fields <- c(
+  "district", "weekday_category", "slot", "recent_calls_4h",
+  "recent_median_response_minutes", "no_recent_completed_responses",
+  "neighboring_calls_4h", "no_geographic_neighbors",
+  "recent_high_priority_calls_4h", "recent_high_priority_delays_4h",
+  "neighboring_high_priority_delays_4h", "neighboring_median_response_minutes",
+  "no_neighboring_completed_responses"
+)
+model_codebook <- data.table(
+  predictor = predictor_fields,
+  source_field = c("district_code", "weekday", "window_start_hour", predictor_fields[4:13]),
+  definition = c(
+    "Community district as a categorical variable; construct factor in modeling.",
+    "ISO weekday as a categorical variable (Monday=1); construct factor in modeling.",
+    "Local forecast-start hour as a categorical time slot: 0, 4, 8, 12, 16, or 20.",
+    "All-severity calls received in district during preceding four elapsed hours.",
+    "Median valid positive response minutes for all-severity arrivals in preceding four elapsed hours; NA if none.",
+    "1 if no eligible district arrivals contribute to recent response median.",
+    "All-severity calls received in shared-line neighboring districts during preceding four elapsed hours.",
+    "1 when district has no shared-line geographic neighbors.",
+    "Initial severity 1-3 calls received in district during preceding four elapsed hours.",
+    "Initial severity 1-3, source-valid responses >600 seconds whose first unit arrived in district during preceding four elapsed hours.",
+    "Same delayed high-priority arrival count, pooled across neighboring districts during preceding four elapsed hours.",
+    "Median valid positive response minutes for individual arrivals in neighboring districts during preceding four elapsed hours, all severities; NA if none.",
+    "1 if no eligible neighboring arrivals contribute to neighboring median."
+  )
+)
+stopifnot(all(model_codebook$source_field %in% names(ems_model_data)))
+fwrite(model_codebook, file.path(processed_directory, "ems_2024_2025_predictors_codebook.csv"))
+
+model_codebook
+```
+
+## 6. Final coverage checks
+
+Confirm complete four-hour coverage and valid outcome/predictor relationships. These checks are displayed here without separate exports.
+
+```{r}
+ems_4h[, first_window_left_censored := window_start == study_start]
+stopifnot(
+  !anyDuplicated(ems_4h, by = c("district_code", "window_start")),
+  !anyNA(ems_4h$recent_calls_4h), !anyNA(ems_4h$neighboring_calls_4h),
+  all(is.na(ems_4h$recent_median_response_minutes) ==
+    (ems_4h$no_recent_completed_responses == 1L)),
+  all(ems_4h$responses_over_10_minutes <= ems_4h$valid_high_priority_responses)
+)
+coverage_checks <- ems_4h[, .(
+  rows = .N, districts = uniqueN(district_code), days = uniqueN(local_date),
+  total_calls = sum(all_calls), high_priority_calls = sum(high_priority_calls),
+  eligible_high_priority_responses = sum(valid_high_priority_responses),
+  delays_over_10_minutes = sum(responses_over_10_minutes),
+  percent_windows_without_delays = round(100 * mean(responses_over_10_minutes == 0L), 2)
+), by = year]
+stopifnot(all(coverage_checks$districts == 59L),
+  coverage_checks[year == 2024L, rows] == 59L * 366L * 6L,
+  coverage_checks[year == 2025L, rows] == 59L * 365L * 6L)
+coverage_checks
+```

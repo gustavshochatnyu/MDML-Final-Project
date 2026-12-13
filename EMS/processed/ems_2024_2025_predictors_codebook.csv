@@ -1,0 +1,14 @@
+predictor,source_field,definition
+district,district_code,Community district as a categorical variable; construct factor in modeling.
+weekday_category,weekday,ISO weekday as a categorical variable (Monday=1); construct factor in modeling.
+slot,window_start_hour,"Local forecast-start hour as a categorical time slot: 0, 4, 8, 12, 16, or 20."
+recent_calls_4h,recent_calls_4h,All-severity calls received in district during preceding four elapsed hours.
+recent_median_response_minutes,recent_median_response_minutes,Median valid positive response minutes for all-severity arrivals in preceding four elapsed hours; NA if none.
+no_recent_completed_responses,no_recent_completed_responses,1 if no eligible district arrivals contribute to recent response median.
+neighboring_calls_4h,neighboring_calls_4h,All-severity calls received in shared-line neighboring districts during preceding four elapsed hours.
+no_geographic_neighbors,no_geographic_neighbors,1 when district has no shared-line geographic neighbors.
+recent_high_priority_calls_4h,recent_high_priority_calls_4h,Initial severity 1-3 calls received in district during preceding four elapsed hours.
+recent_high_priority_delays_4h,recent_high_priority_delays_4h,"Initial severity 1-3, source-valid responses >600 seconds whose first unit arrived in district during preceding four elapsed hours."
+neighboring_high_priority_delays_4h,neighboring_high_priority_delays_4h,"Same delayed high-priority arrival count, pooled across neighboring districts during preceding four elapsed hours."
+neighboring_median_response_minutes,neighboring_median_response_minutes,"Median valid positive response minutes for individual arrivals in neighboring districts during preceding four elapsed hours, all severities; NA if none."
+no_neighboring_completed_responses,no_neighboring_completed_responses,1 if no eligible neighboring arrivals contribute to neighboring median.

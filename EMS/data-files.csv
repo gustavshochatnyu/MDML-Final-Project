@@ -1,0 +1,8 @@
+path,bytes,md5,purpose
+data/raw/EMS_Incident_Dispatch_Data_2024_25.csv,293362000,5a0f31d2f4ad507dde63c832d77e3f82,Local raw source; excluded from Git
+data/raw/Community_Districts.csv,3687456,0e57784125b226414419718e429a9f1f,District boundaries
+EMS/processed/ems_2024_2025_model_data.rds,3553086,1b296995ed47a181a72a1f528c24e4cc,Processed modeling input
+EMS/processed/ems_2024_2025_predictors_codebook.csv,1917,57d81be751961560e0d949e8e8882c3a,Predictor definitions
+EMS/processed/external/ems_2024_2025_weather_crashes_permits_closures_4h.csv,68405549,ada2a77492721c3ae2d18a24bbcdf6d5,External features / documentation
+EMS/processed/external/EMS permit feature column descriptions.xlsx,3112,ba165d3c1a8e1b1a041b533300d1f7ec,External features / documentation
+EMS/processed/external/EMS weather features data dictionary.xlsx,4400,0d8b62b3f51af2f659da585e1b59a8e6,External features / documentation

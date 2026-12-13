@@ -3,3 +3,17 @@ data/EMS_Incident_Dispatch_Data_20261201.csv
 data/EMS_Incident_Dispatch_Enriched.csv
 /data/EMS_Incident_Dispatch_Data_20261201.csv
 /data/EMS_Incident_Dispatch_Enriched.csv
+
+# EMS workflow: local raw data and generated/cache files
+.Rhistory
+.RData
+.Rproj.user/
+**/.quarto/
+**/*_cache/
+**/*_files/
+renv/library/
+renv/staging/
+/data/raw/EMS_Incident_Dispatch_Data_2024_25.csv
+/EMS/processed/ems_2024_2025_model_data.csv
+/src/Preparation.html
+/src/Modeling.html

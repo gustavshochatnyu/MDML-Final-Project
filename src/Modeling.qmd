@@ -1,0 +1,1451 @@
+---
+title: "EMS Modeling 2: Predictor selection across data sources"
+format: html
+execute:
+  message: true
+  warning: true
+---
+
+## 1. Comparison design
+
+The outcome is the number of high-priority EMS incidents with valid recorded response durations exceeding ten minutes in each community district during the next four-hour window. Both models use the same ten predictors and the same observations. Models are fitted once on all 2024 windows. Days 1–15 of each month in 2025 are used for validation and model/predictor comparisons. Days 16 through month-end are reserved for final evaluation after model choices are frozen; they are first predicted and evaluated in the final test section after the model specification is frozen.
+
+Each model selects the five districts with the highest predicted counts before each window. We count actual eligible delays in those locations during that window and sum across the validation dates. Total captured delays is the model-comparison criterion. Percentage captured uses the same denominator for every method, so it gives the same ordering. Historical averages and the actual top five districts provide comparison benchmarks. Hindsight selection uses realized outcomes and is not an achievable forecast; captured delays are not necessarily preventable delays.
+
+All activity features summarize \[forecast start minus four elapsed hours, forecast start). Both models use 2024 information for fitting and missing-value replacement. Recent activity is available to each validation prediction as its window begins; the models are not refitted in 2025. Outcome windows follow NYC local-clock boundaries, with elapsed duration differences at daylight saving transitions documented during preparation.
+
+## 2. Load prepared observations and specify predictors
+
+Run Preparation.qmd first. Paths are relative to the repository root or its src folder; no raw incident processing is repeated here. Results are displayed in this notebook; tables, fitted models, and predictions remain available in the R session.
+
+```{r}
+library(data.table)
+library(ranger)
+find_repository_root <- function(start = getwd()) {
+  path <- normalizePath(start, mustWork = TRUE)
+  repeat {
+    if (all(dir.exists(file.path(path, c("src", "data", "EMS"))))) return(path)
+    parent <- dirname(path)
+    if (identical(parent, path)) stop("Run from the repository root or a folder inside it.")
+    path <- parent
+  }
+}
+project_directory <- find_repository_root()
+processed_directory <- file.path(project_directory, "EMS", "processed")
+model_data <- as.data.table(readRDS(file.path(processed_directory, "ems_2024_2025_model_data.rds")))
+
+predictors <- c(
+  "district", "weekday_category", "slot", "recent_calls_4h",
+  "recent_median_response_minutes", "no_recent_completed_responses",
+  "neighboring_calls_4h", "no_geographic_neighbors",
+  "neighboring_median_response_minutes", "no_neighboring_completed_responses"
+)
+predictor_reference <- fread(file.path(processed_directory, "ems_2024_2025_predictors_codebook.csv"))
+predictor_reference <- predictor_reference[match(predictors, predictor)]
+stopifnot(!anyNA(predictor_reference$predictor),
+  all(predictor_reference$source_field %in% names(model_data)))
+predictor_reference
+
+# Set the split before inspecting outcomes or generating predictions.
+model_data[, sample_role := fcase(
+  year == 2024L, "Training",
+  year == 2025L & as.integer(format(local_date, "%d")) <= 15L, "Validation",
+  year == 2025L, "Reserved test",
+  default = "Outside study"
+)]
+split_counts <- model_data[, .(observations = .N, days = uniqueN(local_date)), by = sample_role]
+stopifnot(
+  split_counts[sample_role == "Training", observations] == 59L * 366L * 6L,
+  split_counts[sample_role == "Validation", observations] == 59L * 180L * 6L,
+  split_counts[sample_role == "Reserved test", observations] == 59L * 185L * 6L,
+  !any(model_data$sample_role == "Outside study")
+)
+split_counts
+# Keep only keys for checking separation; no test outcomes enter fitting/evaluation.
+reserved_test_keys <- model_data[sample_role == "Reserved test", .(district_code, window_start)]
+model_data <- model_data[sample_role %in% c("Training", "Validation")]
+
+stopifnot(
+  all(model_data$window_hours == 4L),
+  setequal(unique(model_data$year), c(2024L, 2025L)),
+  !anyDuplicated(model_data, by = c("district_code", "window_start")),
+  !anyNA(model_data$responses_over_10_minutes),
+  all(model_data$responses_over_10_minutes >= 0L)
+)
+sample_coverage <- model_data[, .(
+  observations = .N, days = uniqueN(local_date), districts = uniqueN(district_code),
+  total_delays = sum(responses_over_10_minutes)
+), by = year]
+stopifnot(
+  sample_coverage[year == 2024L, observations] == 59L * 366L * 6L,
+  sample_coverage[year == 2025L, observations] == 59L * 180L * 6L,
+  all(sample_coverage$districts == 59L)
+)
+sample_coverage[order(year)]
+```
+
+The ten inputs include district, weekday, local four-hour slot, district and neighboring call volume, district and neighboring median response time, and indicators for missing response information or geographic neighbors. Their exact definitions are shown above. Predictors and future-window outcomes are selected explicitly, so future call counts and delay counts cannot enter the model accidentally.
+
+## 3. Define the samples and handle missing predictor values
+
+District, weekday, and time slot are categorical for both models. Missing district and neighboring medians are filled separately using their corresponding 2024 medians; their absence indicators remain in the models. No missing-value replacements are estimated from 2025.
+
+```{r}
+training <- copy(model_data[year == 2024L])
+validation <- copy(model_data[sample_role == "Validation"])
+stopifnot(
+  all(as.integer(format(validation$local_date, "%d")) <= 15L),
+  nrow(merge(validation[, .(district_code, window_start)], reserved_test_keys,
+    by = c("district_code", "window_start"))) == 0L
+)
+stopifnot(max(training$window_end) <= min(validation$window_start))
+district_levels <- sort(unique(training$district_code))
+for (dataset in list(training, validation)) {
+  dataset[, `:=`(
+    district = factor(district_code, levels = district_levels),
+    weekday_category = factor(weekday, levels = 1:7),
+    slot = factor(window_start_hour, levels = seq.int(0L, 20L, by = 4L))
+  )]
+}
+median_fields <- c("recent_median_response_minutes", "neighboring_median_response_minutes")
+imputation_values <- rbindlist(lapply(median_fields, function(field) {
+  value <- median(training[[field]], na.rm = TRUE)
+  stopifnot(is.finite(value))
+  summary <- data.table(predictor = field, training_median = value,
+    missing_training = sum(is.na(training[[field]])),
+    missing_validation = sum(is.na(validation[[field]])))
+  set(training, which(is.na(training[[field]])), field, value)
+  set(validation, which(is.na(validation[[field]])), field, value)
+  summary
+}))
+stopifnot(!anyNA(training[, ..predictors]), !anyNA(validation[, ..predictors]))
+imputation_values
+```
+
+The median response-time replacements were estimated from the 2024 training data: 8.75 minutes for districts and 8.78 minutes for neighboring districts. Missing values were more common for neighboring-district summaries than district summaries; the corresponding indicators preserve that distinction in the models.
+
+## 4. Fit Poisson regression and random forest
+
+Poisson regression models a nonnegative expected count with additive effects on the log scale. The forest can learn nonlinear relationships and interactions. Both use the same predictor formula. Forest settings are fixed at 300 trees, mtry=3, minimum node size=20, and maximum depth=15, with no tuning against these results.
+
+Some indicators may be exactly redundant with district or other indicators. Poisson regression can drop linearly dependent coefficients while retaining their information through the remaining terms; the diagnostic table reports any such terms. This is distinct from failure to converge.
+
+```{r}
+model_formula <- reformulate(predictors, response = "responses_over_10_minutes")
+message("Fitting Poisson regression on 2024")
+poisson_fit <- glm(model_formula, data = as.data.frame(training),
+  family = poisson(link = "log"), control = glm.control(maxit = 100))
+stopifnot(isTRUE(poisson_fit$converged))
+poisson_prediction <- as.numeric(predict(poisson_fit,
+  newdata = as.data.frame(validation), type = "response"))
+
+message("Fitting random forest on 2024")
+forest_fit <- ranger(model_formula, data = as.data.frame(training),
+  num.trees = 300, mtry = 3, min.node.size = 20, max.depth = 15,
+  respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+forest_prediction <- as.numeric(predict(forest_fit,
+  data = as.data.frame(validation))$predictions)
+stopifnot(
+  length(poisson_prediction) == nrow(validation),
+  length(forest_prediction) == nrow(validation),
+  all(is.finite(poisson_prediction)), all(poisson_prediction >= 0),
+  all(is.finite(forest_prediction)), all(forest_prediction >= 0)
+)
+aliased_terms <- names(coef(poisson_fit))[is.na(coef(poisson_fit))]
+poisson_diagnostics <- data.table(
+  converged = poisson_fit$converged,
+  iterations = poisson_fit$iter,
+  redundant_terms = if (length(aliased_terms)) paste(aliased_terms, collapse = ", ") else "None"
+)
+poisson_diagnostics
+```
+
+Poisson regression converged in five iterations. The `no_geographic_neighbors` coefficient was aliased because it is redundant with the district indicators; this did not prevent the model from fitting or predicting.
+
+## 5. Calculate historical averages and collect predictions
+
+For each district, weekday, and four-hour local time slot, the historical baseline is the average observed delay count in 2024. The numerical predictions differ by model, but all methods use the same first-half-of-month 2025 validation windows and actual outcomes.
+
+```{r}
+historical_means <- training[, .(historical_prediction = mean(responses_over_10_minutes)),
+  by = .(district_code, weekday, window_start_hour)]
+validation[, `:=`(poisson_prediction = poisson_prediction, forest_prediction = forest_prediction)]
+validation <- merge(validation, historical_means,
+  by = c("district_code", "weekday", "window_start_hour"), all.x = TRUE)
+stopifnot(!anyNA(validation$historical_prediction))
+method_prediction_fields <- c(
+  "Poisson regression" = "poisson_prediction",
+  "Random forest" = "forest_prediction",
+  "Historical average" = "historical_prediction"
+)
+validation_predictions <- rbindlist(lapply(names(method_prediction_fields), function(label) {
+  field <- method_prediction_fields[[label]]
+  validation[, .(district_code, local_date, window_start, window_end,
+    actual_count = responses_over_10_minutes, method = label, predicted_count = get(field))]
+}))
+forecast_coverage <- validation_predictions[, .(
+  rows = .N, districts = uniqueN(district_code)
+), by = .(method, window_start)]
+stopifnot(all(forecast_coverage$rows == 59L), all(forecast_coverage$districts == 59L))
+```
+
+The historical-average predictions were available for all validation district-windows, and the prediction table contains the same 59 districts for each method and window.
+
+## 6. Compare delays captured in five selected districts
+
+Within each validation forecast window, choose five districts by descending predicted delay count, breaking ties by district ID. Sum actual delays in the selected locations. The hindsight benchmark chooses the actual top five afresh in each window; it is not a fixed set of five annual leaders.
+
+```{r}
+validation_predictions[, selected_top5 := {
+  chosen <- rep(FALSE, .N)
+  chosen[head(order(-predicted_count, district_code), 5L)] <- TRUE
+  chosen
+}, by = .(method, window_start)]
+capture_by_window <- validation_predictions[, .(
+  selected_districts = sum(selected_top5),
+  captured_delays = sum(actual_count[selected_top5]), total_delays = sum(actual_count)
+), by = .(method, local_date, window_start)]
+stopifnot(all(capture_by_window$selected_districts == 5L))
+hindsight_by_window <- validation[, {
+  chosen <- head(order(-responses_over_10_minutes, district_code), 5L)
+  .(selected_districts = 5L, captured_delays = sum(responses_over_10_minutes[chosen]),
+    total_delays = sum(responses_over_10_minutes))
+}, by = .(local_date, window_start)]
+hindsight_by_window[, method := "Actual top five (hindsight)"]
+benchmark_check <- merge(capture_by_window,
+  hindsight_by_window[, .(window_start, hindsight_delays = captured_delays)], by = "window_start")
+stopifnot(all(benchmark_check$captured_delays <= benchmark_check$hindsight_delays))
+capture_by_window <- rbindlist(list(capture_by_window, hindsight_by_window), use.names = TRUE)
+capture_summary <- capture_by_window[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  validation_days = uniqueN(local_date), windows = .N
+), by = method]
+stopifnot(all(capture_summary$validation_days == 180L),
+  all(capture_summary$windows == 180L * 6L),
+  uniqueN(capture_summary$total_delays) == 1L)
+method_order <- c("Poisson regression", "Random forest", "Historical average", "Actual top five (hindsight)")
+capture_summary <- capture_summary[match(method_order, method)]
+comparison_table <- capture_summary[, .(
+  `Forecast hours` = 4L, Method = method,
+  `Delays in selected districts` = captured_delays,
+  `Percent of delays captured` = round(100 * captured_delays / total_delays, 2)
+)]
+stopifnot(all(as.integer(format(validation_predictions$local_date, "%d")) <= 15L))
+cat("Validation: days 1–15 of every month in 2025 (180 days);", unique(capture_summary$total_delays),
+  "eligible high-priority delays; five districts selected per window.\n")
+comparison_table
+
+
+```
+
+The random forest captured 12,752 validation delays (18.16%), compared with 12,705 (18.09%) for Poisson regression. The difference is small, and historical averages captured slightly more than either model: 12,798 delays (18.23%). These results support taking the forest forward as a practical modeling choice, rather than establishing that it is decisively superior. The hindsight benchmark captured 30.39%, indicating room for better hotspot identification without establishing how much of that variation is predictable.
+
+## 7. Ablate the initial EMS predictors in logical groups
+
+We tested the contribution of the initial EMS predictors after fitting the full ten-predictor random forest. Each predictor was removed alone unless two fields represented one information source: each recent median response-time measure was removed together with its corresponding indicator for no completed responses. We also removed all neighboring-district predictors together. Every reduced model used the same training data, validation dates, forest settings, and top-five capture criterion as the full model.
+
+```{r}
+ems_ablation_groups <- list(
+  "Without district" = "district",
+  "Without weekday" = "weekday_category",
+  "Without four-hour slot" = "slot",
+  "Without district recent call volume" = "recent_calls_4h",
+  "Without district recent response information" = c(
+    "recent_median_response_minutes", "no_recent_completed_responses"),
+  "Without neighboring call volume" = "neighboring_calls_4h",
+  "Without neighboring recent response information" = c(
+    "neighboring_median_response_minutes", "no_neighboring_completed_responses"),
+  "Without all neighboring predictors" = c(
+    "neighboring_calls_4h", "no_geographic_neighbors",
+    "neighboring_median_response_minutes", "no_neighboring_completed_responses")
+)
+full_ems_prediction <- validation_predictions[method == "Random forest", .(
+  district_code, local_date, window_start, actual_count,
+  method = "Full ten-predictor EMS forest", predicted_count)]
+ems_ablation_predictions <- rbindlist(lapply(names(ems_ablation_groups), function(label) {
+  keep <- setdiff(predictors, ems_ablation_groups[[label]])
+  fit <- ranger(reformulate(keep, response = "responses_over_10_minutes"),
+    data = as.data.frame(training), num.trees = 300, mtry = 3,
+    min.node.size = 20, max.depth = 15,
+    respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+  pred <- as.numeric(predict(fit, data = as.data.frame(validation))$predictions)
+  stopifnot(length(pred) == nrow(validation), all(is.finite(pred)), all(pred >= 0))
+  validation[, .(district_code, local_date, window_start,
+    actual_count = responses_over_10_minutes, method = label, predicted_count = pred)]
+}))
+ems_ablation_predictions <- rbindlist(
+  list(full_ems_prediction, ems_ablation_predictions), use.names = TRUE)
+ems_ablation_predictions[, selected_top5 := {
+  take <- head(order(-predicted_count, district_code), 5L)
+  flag <- rep(FALSE, .N); flag[take] <- TRUE; flag
+}, by = .(method, window_start)]
+ems_ablation_windows <- ems_ablation_predictions[, .(
+  captured_delays = sum(actual_count[selected_top5]),
+  total_delays = sum(actual_count)
+), by = .(method, local_date, window_start)]
+ems_ablation_summary <- ems_ablation_windows[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  validation_days = uniqueN(local_date), windows = .N
+), by = method]
+full_ems_capture <- ems_ablation_summary[
+  method == "Full ten-predictor EMS forest", captured_delays]
+ems_ablation_summary[, `:=`(
+  percent_captured = round(100 * captured_delays / total_delays, 2),
+  change_vs_full = captured_delays - full_ems_capture)]
+month_ems_capture <- ems_ablation_windows[, .(
+  captured_delays = sum(captured_delays)
+), by = .(method, month = format(local_date, "%Y-%m"))]
+month_ems_full <- month_ems_capture[method == "Full ten-predictor EMS forest",
+  .(month, full_capture = captured_delays)]
+month_ems_capture <- merge(month_ems_capture, month_ems_full, by = "month")
+month_ems_capture[, change_vs_full := captured_delays - full_capture]
+ems_ablation_months <- month_ems_capture[method != "Full ten-predictor EMS forest", .(
+  months_better = sum(change_vs_full > 0), months_tied = sum(change_vs_full == 0),
+  months_worse = sum(change_vs_full < 0), total_change_vs_full = sum(change_vs_full)
+), by = method]
+ems_ablation_summary
+setorder(ems_ablation_months, -total_change_vs_full)
+ems_ablation_months
+```
+
+Removing district reduced capture by 1,698 delays, while removing the four-hour slot reduced it by 271. Removing all neighboring-district predictors reduced capture by 140. The response-information groups had smaller effects: removing district response information reduced capture by 72, and removing neighboring response information reduced it by 14. Removing recent district call volume increased capture by 36 delays, about 0.05 percentage points, but it improved capture in seven validation months, tied in one, and lowered it in four. Given that small and mixed difference, we retain recent call volume and the full ten-predictor EMS set as the starting model; we do not treat the ablation as evidence that recent call volume materially improves or harms performance.
+
+## 8. Compare random forest predictor groups
+
+We compare the current ten-predictor forest with three additions: recent high-priority call volume; recent high-priority delay counts in the district and its neighbors; and all three features together. These are planned group comparisons rather than a search over every possible subset. Recent delay features use responses arriving before forecast start, not outcomes from the window being predicted.
+
+All variants use the same 2024 training sample, days 1–15 of each 2025 month for validation, training-based median replacements, and fixed forest settings. The current forest predictions are reused. The reserved second halves of months are not predicted or evaluated. Total captured validation delays is the selection criterion.
+
+```{r}
+feature_groups <- list(
+  "Current random forest" = predictors,
+  "Forest + high-priority calls" = c(predictors, "recent_high_priority_calls_4h"),
+  "Forest + recent high-priority delays" = c(predictors,
+    "recent_high_priority_delays_4h", "neighboring_high_priority_delays_4h"),
+  "Forest + all three features" = c(predictors, "recent_high_priority_calls_4h",
+    "recent_high_priority_delays_4h", "neighboring_high_priority_delays_4h")
+)
+feature_group_definitions <- rbindlist(lapply(names(feature_groups), function(label) {
+  data.table(variant = label, predictor_count = length(feature_groups[[label]]),
+    added_features = paste(setdiff(feature_groups[[label]], predictors), collapse = ", "))
+}))
+feature_group_definitions
+
+stopifnot(
+  nrow(training) == 59L * 366L * 6L,
+  nrow(validation) == 59L * 180L * 6L,
+  all(as.integer(format(validation$local_date, "%d")) <= 15L),
+  nrow(merge(validation[, .(district_code, window_start)], reserved_test_keys,
+    by = c("district_code", "window_start"))) == 0L
+)
+for (fields in feature_groups) {
+  stopifnot(!anyNA(training[, ..fields]), !anyNA(validation[, ..fields]))
+}
+
+current_forest_predictions <- copy(validation_predictions[method == "Random forest"])
+current_forest_predictions[, method := "Current random forest"]
+new_feature_predictions <- rbindlist(lapply(names(feature_groups)[-1L], function(label) {
+  message("Feature-group comparison: ", label)
+  feature_formula <- reformulate(feature_groups[[label]], response = "responses_over_10_minutes")
+  fit <- ranger(feature_formula, data = as.data.frame(training),
+    num.trees = 300, mtry = 3, min.node.size = 20, max.depth = 15,
+    respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+  predicted <- as.numeric(predict(fit, data = as.data.frame(validation))$predictions)
+  stopifnot(length(predicted) == nrow(validation),
+    all(is.finite(predicted)), all(predicted >= 0))
+  validation[, .(district_code, local_date, window_start, window_end,
+    actual_count = responses_over_10_minutes, method = label, predicted_count = predicted)]
+}))
+feature_group_predictions <- rbindlist(list(
+  current_forest_predictions[, .(district_code, local_date, window_start, window_end,
+    actual_count, method, predicted_count)],
+  new_feature_predictions,
+  validation_predictions[method == "Historical average", .(
+    district_code, local_date, window_start, window_end, actual_count, method, predicted_count)]
+))
+feature_group_predictions[, selected_top5 := {
+  stopifnot(.N == 59L, uniqueN(district_code) == 59L)
+  selected <- rep(FALSE, .N)
+  selected[head(order(-predicted_count, district_code), 5L)] <- TRUE
+  selected
+}, by = .(method, window_start)]
+
+feature_capture_by_window <- feature_group_predictions[, .(
+  captured_delays = sum(actual_count[selected_top5]), total_delays = sum(actual_count)
+), by = .(method, local_date, window_start)]
+feature_hindsight <- copy(hindsight_by_window[, .(
+  method, local_date, window_start, captured_delays, total_delays)])
+feature_capture_by_window <- rbindlist(list(feature_capture_by_window, feature_hindsight))
+feature_capture_summary <- feature_capture_by_window[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  validation_days = uniqueN(local_date), windows = .N
+), by = method]
+stopifnot(all(feature_capture_summary$validation_days == 180L),
+  all(feature_capture_summary$windows == 180L * 6L),
+  uniqueN(feature_capture_summary$total_delays) == 1L,
+  feature_capture_summary[method == "Current random forest", captured_delays] ==
+    capture_summary[method == "Random forest", captured_delays])
+feature_method_order <- c("Historical average", names(feature_groups), "Actual top five (hindsight)")
+feature_capture_summary <- feature_capture_summary[match(feature_method_order, method)]
+feature_comparison_table <- feature_capture_summary[, .(
+  `Predictor set / benchmark` = method,
+  `Delays in selected districts` = captured_delays,
+  `Percent of delays captured` = round(100 * captured_delays / total_delays, 2)
+)]
+feature_comparison_table
+```
+
+### Interpretation and model carried forward
+
+The forest with recent high-priority delay counts is the best-performing version so far among the models and predictor sets evaluated on the validation dates. It captured 12,855 delays (18.31%), compared with 12,752 (18.16%) for the ten-predictor forest and 12,798 (18.23%) for historical averages. The gains are modest: 103 additional delays relative to the current forest and 57 relative to the historical baseline. Adding high-priority call volume alone or combining all three additional features produced smaller capture totals.
+
+We carry this version forward as the starting model for further feature comparisons. This is a validation-based choice, not a claim of definitive superiority or a final test result. The hindsight benchmark of 30.39% shows additional room for hotspot identification, without establishing that all remaining variation is predictable.
+
+### Predictors in the selected forest
+
+The selected version contains the following 12 predictors. Activity summaries use the four elapsed hours immediately before forecast start, excluding forecast start itself. Missing district and neighboring medians are replaced using their respective 2024 training medians only.
+
+| Predictor | Definition |
+|----|----|
+| district | Community district, represented as a categorical variable. |
+| weekday_category | Day of the week, represented as a categorical variable. |
+| slot | Local four-hour forecast starting slot, represented as a categorical variable. |
+| recent_calls_4h | All-severity calls received in the district during the preceding four hours. |
+| recent_median_response_minutes | Median valid, positive response time among all-severity responses whose first unit arrived in the district during the preceding four hours. |
+| no_recent_completed_responses | Indicates that no eligible arrivals were available to calculate the district response median. |
+| neighboring_calls_4h | All-severity calls received in shared-boundary neighboring districts during the preceding four hours. |
+| no_geographic_neighbors | Indicates that the district has no neighbors under the shared-boundary rule. |
+| neighboring_median_response_minutes | Median valid, positive response time pooled across individual all-severity arrivals in neighboring districts during the preceding four hours. |
+| no_neighboring_completed_responses | Indicates that no eligible neighboring arrivals were available to calculate that median. |
+| recent_high_priority_delays_4h | High-priority responses with valid durations exceeding ten minutes whose first unit arrived in the district during the preceding four hours. |
+| neighboring_high_priority_delays_4h | The corresponding high-priority delayed-response arrival count pooled across neighboring districts during the preceding four hours. |
+
+The selected version does not include recent_high_priority_calls_4h. The delay-count predictors describe responses already observed before forecast start; the outcome counts delayed high-priority incidents received during the future forecast window.
+
+```{r}
+selected_feature_group <- "Forest + recent high-priority delays"
+selected_predictors <- feature_groups[[selected_feature_group]]
+stopifnot(length(selected_predictors) == 12L,
+  !("recent_high_priority_calls_4h" %in% selected_predictors))
+```
+
+The selected EMS predictor vector carries forward the ten baseline predictors plus the two high-priority delay-count features; high-priority call volume is excluded based on its lower validation capture.
+
+## 9. Compare weather predictor groups
+
+The starting model is the selected 12-predictor EMS forest. We first add each weather group separately to that same model: precipitation/snow, temperature/ice, visibility/fog, and wind. If multiple groups individually exceed its validation capture, we also test their combination. This is a limited group comparison rather than an exhaustive subset search; the combination is retained only if its own result supports doing so.
+
+Weather summaries refer to the four hours before forecast start. Accumulated precipitation and snowfall use end-of-hour measurements; instantaneous weather measures use observations preceding forecast start, as documented in the supplied weather dictionary. UTC forecast-start timestamps and district IDs are the join keys. The storm-risk flag is excluded pending clarification of its hourly alignment; the related CAPE field is also outside these four groups.
+
+Models use the same 2024 training observations, first-half-of-month 2025 validation dates, and fixed forest settings. No predictions or performance measures are generated for reserved dates. These comparisons assess whether weather adds predictive information to EMS features; they do not estimate a causal effect of weather on delays.
+
+### Join weather features to training and validation observations
+
+```{r}
+weather_groups <- list(
+  "Precipitation and snow" = c("wx_precip_in_4h", "wx_precip_hours_4h",
+    "wx_precip_max_hr_in", "wx_snow_in_4h", "wx_snow_depth_in"),
+  "Temperature and ice" = c("wx_temp_mean_f", "wx_feels_min_f", "wx_feels_max_f",
+    "wx_any_freezing_4h", "wx_freeze_thaw_4h", "wx_frost_risk_4h"),
+  "Visibility and fog" = c("wx_vis_min_mi", "wx_vis_mean_mi",
+    "wx_fog_proxy_4h", "wx_dewpoint_spread_f"),
+  "Wind" = c("wx_wind_mean_mph", "wx_gust_max_mph")
+)
+weather_fields <- unique(unlist(weather_groups, use.names = FALSE))
+weather_path <- file.path(processed_directory, "external", "ems_2024_2025_weather_crashes_permits_closures_4h.csv")
+weather_keys <- c("district_code", "window_start_utc")
+weather_features <- fread(weather_path,
+  select = c(weather_keys, weather_fields),
+  colClasses = list(character = weather_keys))
+stopifnot(!anyDuplicated(weather_features, by = weather_keys))
+
+join_weather <- function(dataset) {
+  result <- copy(dataset)
+  result[, weather_join_order := seq_len(.N)]
+  result[, window_start_utc := format(window_start, "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")]
+  joined <- merge(result, weather_features, by = weather_keys, all.x = TRUE, sort = FALSE)
+  stopifnot(nrow(joined) == nrow(dataset),
+    !anyDuplicated(joined, by = weather_keys),
+    !anyNA(joined[, ..weather_fields]))
+  # Restore exactly the same row order used by the existing model objects.
+  setorder(joined, weather_join_order)
+  joined[, weather_join_order := NULL]
+  joined
+}
+training_weather <- join_weather(training)
+validation_weather <- join_weather(validation)
+stopifnot(
+  nrow(validation_weather) == 59L * 180L * 6L,
+  all(as.integer(format(validation_weather$local_date, "%d")) <= 15L),
+  nrow(merge(validation_weather[, .(district_code, window_start)], reserved_test_keys,
+    by = c("district_code", "window_start"))) == 0L
+)
+# Current weather columns have no missing values; fail above if coverage changes
+# rather than silently dropping observations or treating missing weather as zero.
+weather_group_reference <- rbindlist(lapply(names(weather_groups), function(label) {
+  data.table(Group = label, Fields = paste(weather_groups[[label]], collapse = ", "))
+}))
+weather_group_reference
+```
+
+The join checks show that weather features map one-to-one onto all training and validation windows, with no missing values in the tested fields.
+
+### Fit each weather addition against the same EMS model
+
+```{r}
+weather_baseline_label <- "Selected EMS forest"
+weather_model_order <- c(weather_baseline_label, paste("EMS forest +", names(weather_groups)))
+weather_baseline_predictions <- copy(feature_group_predictions[
+  method == selected_feature_group,
+  .(district_code, local_date, window_start, window_end, actual_count, predicted_count)
+])
+stopifnot(nrow(weather_baseline_predictions) == nrow(validation_weather))
+weather_baseline_predictions[, method := weather_baseline_label]
+
+fit_weather_group <- function(fields, label) {
+  message("Weather comparison: ", label)
+  formula <- reformulate(c(selected_predictors, fields), response = "responses_over_10_minutes")
+  fit <- ranger(formula, data = as.data.frame(training_weather),
+    num.trees = 300, mtry = 3, min.node.size = 20, max.depth = 15,
+    respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+  predicted <- as.numeric(predict(fit, data = as.data.frame(validation_weather))$predictions)
+  stopifnot(all(is.finite(predicted)), all(predicted >= 0),
+    length(predicted) == nrow(validation_weather))
+  validation_weather[, .(district_code, local_date, window_start, window_end,
+    actual_count = responses_over_10_minutes, predicted_count = predicted, method = label)]
+}
+weather_new_predictions <- rbindlist(lapply(names(weather_groups), function(label) {
+  fit_weather_group(weather_groups[[label]], paste("EMS forest +", label))
+}))
+weather_predictions <- rbindlist(list(weather_baseline_predictions, weather_new_predictions), use.names = TRUE)
+
+capture_weather <- function(predictions) {
+  predictions[, {
+    stopifnot(.N == 59L, uniqueN(district_code) == 59L)
+    chosen <- head(order(-predicted_count, district_code), 5L)
+    .(captured_delays = sum(actual_count[chosen]), total_delays = sum(actual_count))
+  }, by = .(method, local_date, window_start)]
+}
+weather_capture <- capture_weather(weather_predictions)
+weather_screening <- weather_capture[, .(captured_delays = sum(captured_delays)), by = method]
+baseline_capture <- weather_screening[method == weather_baseline_label, captured_delays]
+stopifnot(length(baseline_capture) == 1L,
+  baseline_capture == feature_capture_summary[method == selected_feature_group, captured_delays])
+winning_labels <- weather_screening[method != weather_baseline_label & captured_delays > baseline_capture, method]
+winning_groups <- names(weather_groups)[paste("EMS forest +", names(weather_groups)) %in% winning_labels]
+
+if (length(winning_groups) >= 2L) {
+  combined_fields <- unique(unlist(weather_groups[winning_groups], use.names = FALSE))
+  combined_label <- "EMS forest + combined improving weather groups"
+  combined_predictions <- fit_weather_group(combined_fields, combined_label)
+  weather_predictions <- rbindlist(list(weather_predictions, combined_predictions), use.names = TRUE)
+  weather_capture <- rbindlist(list(weather_capture, capture_weather(combined_predictions)))
+  weather_model_order <- c(weather_model_order, combined_label)
+}
+
+# Add benchmarks without using reserved test outcomes.
+weather_benchmark_capture <- copy(feature_capture_by_window[
+  method %in% c("Historical average", "Actual top five (hindsight)")])
+weather_capture <- rbindlist(list(weather_capture, weather_benchmark_capture), use.names = TRUE)
+weather_capture_summary <- weather_capture[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  validation_days = uniqueN(local_date), windows = .N
+), by = method]
+stopifnot(
+  all(weather_capture_summary$validation_days == 180L),
+  all(weather_capture_summary$windows == 180L * 6L),
+  uniqueN(weather_capture_summary$total_delays) == 1L
+)
+weather_capture_summary <- weather_capture_summary[match(
+  c("Historical average", weather_model_order, "Actual top five (hindsight)"), method)]
+weather_comparison_table <- weather_capture_summary[, .(
+  `Predictor set / benchmark` = method,
+  `Delays in selected districts` = captured_delays,
+  `Percent of delays captured` = round(100 * captured_delays / total_delays, 2)
+)]
+weather_comparison_table
+
+# Retain objects in this session; this section creates no output files.
+if (length(winning_groups)) {
+  cat("Groups individually improving capture:", paste(winning_groups, collapse = "; "), "\n")
+} else {
+  cat("No individual weather group improved capture over the selected EMS forest.\n")
+}
+```
+
+### Interpretation of weather comparisons
+
+None of the four weather groups improved validation capture over the selected EMS forest, which captured 12,855 delays (18.31%). Weather additions captured between 12,754 and 12,792 delays (18.16–18.22%). We therefore retain the EMS-only predictor set for the next comparison. These results apply to the tested weather groups and fixed forest settings; they do not establish that weather is unrelated to ambulance delays or could never improve prediction.
+
+## 10. Compare crash predictors
+
+We test total recent crashes, injury-related recent crashes, and both counts together. Each is added to the same selected 12-predictor EMS forest, without weather features. Crash counts summarize activity during the four hours before forecast start. Forest settings, 2024 training observations, and first-half-of-month 2025 validation dates remain fixed. Reserved test dates are not predicted or evaluated.
+
+### Join crash counts and define the comparisons
+
+```{r}
+crash_groups <- list(
+  "EMS forest + total crashes" = "crashes_n",
+  "EMS forest + injury-related crashes" = "crashes_injury_n",
+  "EMS forest + both crash counts" = c("crashes_n", "crashes_injury_n")
+)
+crash_fields <- c("crashes_n", "crashes_injury_n")
+crash_keys <- c("district_code", "window_start_utc")
+crash_features <- fread(file.path(processed_directory, "external",
+  "ems_2024_2025_weather_crashes_permits_closures_4h.csv"),
+  select = c(crash_keys, crash_fields), colClasses = list(character = crash_keys))
+stopifnot(!anyDuplicated(crash_features, by = crash_keys),
+  !anyNA(crash_features[, ..crash_fields]),
+  all(crash_features$crashes_n >= 0), all(crash_features$crashes_injury_n >= 0),
+  all(crash_features$crashes_injury_n <= crash_features$crashes_n))
+
+join_crashes <- function(dataset) {
+  result <- copy(dataset)
+  result[, crash_join_order := seq_len(.N)]
+  result[, window_start_utc := format(window_start, "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")]
+  joined <- merge(result, crash_features, by = crash_keys, all.x = TRUE, sort = FALSE)
+  stopifnot(nrow(joined) == nrow(dataset), !anyDuplicated(joined, by = crash_keys),
+    !anyNA(joined[, ..crash_fields]))
+  setorder(joined, crash_join_order)
+  joined[, crash_join_order := NULL]
+  joined
+}
+training_crashes <- join_crashes(training)
+validation_crashes <- join_crashes(validation)
+stopifnot(nrow(validation_crashes) == 59L * 180L * 6L,
+  all(as.integer(format(validation_crashes$local_date, "%d")) <= 15L),
+  nrow(merge(validation_crashes[, .(district_code, window_start)], reserved_test_keys,
+    by = c("district_code", "window_start"))) == 0L)
+crash_group_reference <- rbindlist(lapply(names(crash_groups), function(label) {
+  data.table(Variant = label, Added_fields = paste(crash_groups[[label]], collapse = ", "))
+}))
+crash_group_reference
+```
+
+The crash join checks confirm that each EMS district-window has one corresponding crash record, with nonnegative totals and injury counts no greater than total crashes.
+
+### Compare captured validation delays
+
+```{r}
+crash_baseline_predictions <- copy(feature_group_predictions[
+  method == selected_feature_group,
+  .(district_code, local_date, window_start, window_end, actual_count, predicted_count)
+])
+crash_baseline_predictions[, method := "Selected EMS forest"]
+crash_new_predictions <- rbindlist(lapply(names(crash_groups), function(label) {
+  message("Crash comparison: ", label)
+  formula <- reformulate(c(selected_predictors, crash_groups[[label]]),
+    response = "responses_over_10_minutes")
+  fit <- ranger(formula, data = as.data.frame(training_crashes),
+    num.trees = 300, mtry = 3, min.node.size = 20, max.depth = 15,
+    respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+  predicted <- as.numeric(predict(fit, data = as.data.frame(validation_crashes))$predictions)
+  stopifnot(length(predicted) == nrow(validation_crashes),
+    all(is.finite(predicted)), all(predicted >= 0))
+  validation_crashes[, .(district_code, local_date, window_start, window_end,
+    actual_count = responses_over_10_minutes, predicted_count = predicted, method = label)]
+}))
+crash_predictions <- rbindlist(list(crash_baseline_predictions, crash_new_predictions), use.names = TRUE)
+crash_capture <- crash_predictions[, {
+  stopifnot(.N == 59L, uniqueN(district_code) == 59L)
+  chosen <- head(order(-predicted_count, district_code), 5L)
+  .(captured_delays = sum(actual_count[chosen]), total_delays = sum(actual_count))
+}, by = .(method, local_date, window_start)]
+crash_benchmark_capture <- copy(feature_capture_by_window[
+  method %in% c("Historical average", "Actual top five (hindsight)")])
+crash_capture <- rbindlist(list(crash_capture, crash_benchmark_capture), use.names = TRUE)
+crash_capture_summary <- crash_capture[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  validation_days = uniqueN(local_date), windows = .N
+), by = method]
+stopifnot(all(crash_capture_summary$validation_days == 180L),
+  all(crash_capture_summary$windows == 180L * 6L),
+  uniqueN(crash_capture_summary$total_delays) == 1L,
+  crash_capture_summary[method == "Selected EMS forest", captured_delays] ==
+    feature_capture_summary[method == selected_feature_group, captured_delays])
+crash_capture_summary <- crash_capture_summary[match(
+  c("Historical average", "Selected EMS forest", names(crash_groups), "Actual top five (hindsight)"), method)]
+crash_comparison_table <- crash_capture_summary[, .(
+  `Predictor set / benchmark` = method,
+  `Delays in selected districts` = captured_delays,
+  `Percent of delays captured` = round(100 * captured_delays / total_delays, 2)
+)]
+crash_comparison_table
+# Results remain in this session; no files are exported.
+```
+
+### Interpretation of crash comparisons
+
+Adding both crash counts produced the best-performing version so far, capturing 12,916 validation delays (18.40%). This is 61 more than the selected EMS-only forest (12,855; 18.31%) and 118 more than historical averages (12,798; 18.23%). Total crashes alone also improved capture, while injury-related crashes alone slightly reduced it. The combined improvement is modest, so it supports carrying both crash counts forward for further validation comparisons rather than claiming a substantial or established generalization gain. Weather features remain excluded from this version.
+
+## 11. Compare permit predictor groups
+
+The starting model contains the selected 12 EMS predictors and both crash counts. Weather is excluded. We add active-work permit measures, new permit activity, and both groups together, keeping the forest settings and validation dates unchanged. A feature group is useful here only if it improves captured delays over that crash-enhanced baseline.
+
+The supplied column permits_new_emerg_n counts emergency authorizations by authorization date, according to the data preparer's clarification. It does not use the later formal permit issue date and is not a subset of permits_new_issued_n. We give it the internal name permits_new_emergency_authorizations_n below; the supplied CSV is unchanged. This clarification supersedes the original spreadsheet's description of that field. The other measures retain their supplied definitions and preceding-four-hour aggregation.
+
+### Join permit features and define the comparisons
+
+```{r}
+permit_groups <- list(
+  "EMS + crashes + active work" = c("permits_active_n", "permits_active_emerg_n",
+    "permits_active_cuts_n", "permits_active_linft"),
+  "EMS + crashes + new permit activity" = c("permits_new_issued_n", "permits_new_started_n",
+    "permits_new_emergency_authorizations_n"),
+  "EMS + crashes + all permit features" = c("permits_active_n", "permits_active_emerg_n",
+    "permits_active_cuts_n", "permits_active_linft", "permits_new_issued_n",
+    "permits_new_started_n", "permits_new_emergency_authorizations_n")
+)
+permit_fields <- unique(unlist(permit_groups, use.names = FALSE))
+permit_source_fields <- c("permits_active_n", "permits_active_emerg_n", "permits_active_cuts_n",
+  "permits_active_linft", "permits_new_issued_n", "permits_new_started_n", "permits_new_emerg_n")
+permit_keys <- c("district_code", "window_start_utc")
+permit_features <- fread(file.path(processed_directory, "external", "ems_2024_2025_weather_crashes_permits_closures_4h.csv"),
+  select = c(permit_keys, permit_source_fields), colClasses = list(character = permit_keys))
+setnames(permit_features, "permits_new_emerg_n", "permits_new_emergency_authorizations_n")
+stopifnot(!anyDuplicated(permit_features, by = permit_keys),
+  !anyNA(permit_features[, ..permit_fields]),
+  all(vapply(permit_features[, ..permit_fields], function(x) all(is.finite(x) & x >= 0), logical(1))),
+  all(permit_features$permits_active_emerg_n <= permit_features$permits_active_n),
+  all(permit_features$permits_active_cuts_n <= permit_features$permits_active_n))
+
+join_permits <- function(dataset) {
+  result <- copy(dataset)
+  result[, permit_join_order := seq_len(.N)]
+  result[, window_start_utc := format(window_start, "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")]
+  joined <- merge(result, permit_features, by = permit_keys, all.x = TRUE, sort = FALSE)
+  stopifnot(nrow(joined) == nrow(dataset), !anyDuplicated(joined, by = permit_keys),
+    !anyNA(joined[, ..permit_fields]))
+  setorder(joined, permit_join_order)
+  joined[, permit_join_order := NULL]
+  joined
+}
+training_permits <- join_permits(training_crashes)
+validation_permits <- join_permits(validation_crashes)
+permit_baseline_predictors <- c(selected_predictors, "crashes_n", "crashes_injury_n")
+stopifnot(length(permit_baseline_predictors) == 14L,
+  nrow(validation_permits) == 59L * 180L * 6L,
+  all(as.integer(format(validation_permits$local_date, "%d")) <= 15L),
+  nrow(merge(validation_permits[, .(district_code, window_start)], reserved_test_keys,
+    by = c("district_code", "window_start"))) == 0L)
+permit_group_reference <- rbindlist(lapply(names(permit_groups), function(label) {
+  data.table(Variant = label, Added_fields = paste(permit_groups[[label]], collapse = ", "))
+}))
+permit_group_reference
+```
+
+The permit join checks confirm one record per EMS district-window and complete, nonnegative coverage for the tested permit measures.
+
+### Compare captured validation delays
+
+```{r}
+permit_baseline_predictions <- copy(crash_predictions[
+  method == "EMS forest + both crash counts",
+  .(district_code, local_date, window_start, window_end, actual_count, predicted_count)
+])
+permit_baseline_predictions[, method := "EMS forest + both crash counts"]
+permit_new_predictions <- rbindlist(lapply(names(permit_groups), function(label) {
+  message("Permit comparison: ", label)
+  formula <- reformulate(c(permit_baseline_predictors, permit_groups[[label]]),
+    response = "responses_over_10_minutes")
+  fit <- ranger(formula, data = as.data.frame(training_permits),
+    num.trees = 300, mtry = 3, min.node.size = 20, max.depth = 15,
+    respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+  predicted <- as.numeric(predict(fit, data = as.data.frame(validation_permits))$predictions)
+  stopifnot(length(predicted) == nrow(validation_permits),
+    all(is.finite(predicted)), all(predicted >= 0))
+  validation_permits[, .(district_code, local_date, window_start, window_end,
+    actual_count = responses_over_10_minutes, predicted_count = predicted, method = label)]
+}))
+permit_predictions <- rbindlist(list(permit_baseline_predictions, permit_new_predictions), use.names = TRUE)
+permit_capture <- permit_predictions[, {
+  stopifnot(.N == 59L, uniqueN(district_code) == 59L)
+  chosen <- head(order(-predicted_count, district_code), 5L)
+  .(captured_delays = sum(actual_count[chosen]), total_delays = sum(actual_count))
+}, by = .(method, local_date, window_start)]
+permit_benchmark_capture <- copy(feature_capture_by_window[
+  method %in% c("Historical average", "Actual top five (hindsight)")])
+permit_capture <- rbindlist(list(permit_capture, permit_benchmark_capture), use.names = TRUE)
+permit_capture_summary <- permit_capture[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  validation_days = uniqueN(local_date), windows = .N
+), by = method]
+stopifnot(all(permit_capture_summary$validation_days == 180L),
+  all(permit_capture_summary$windows == 180L * 6L),
+  uniqueN(permit_capture_summary$total_delays) == 1L,
+  permit_capture_summary[method == "EMS forest + both crash counts", captured_delays] ==
+    crash_capture_summary[method == "EMS forest + both crash counts", captured_delays])
+permit_capture_summary <- permit_capture_summary[match(
+  c("Historical average", "EMS forest + both crash counts", names(permit_groups), "Actual top five (hindsight)"), method)]
+permit_comparison_table <- permit_capture_summary[, .(
+  `Predictor set / benchmark` = method,
+  `Delays in selected districts` = captured_delays,
+  `Percent of delays captured` = round(100 * captured_delays / total_delays, 2)
+)]
+permit_comparison_table
+# Results remain in this session; no files are exported.
+```
+
+### Interpretation of permit comparisons
+
+None of the tested permit groups improved validation capture over the EMS forest with both crash counts (12,916 delays; 18.40%). Active-work measures captured 12,646 delays (18.01%), new permit activity captured 12,800 (18.23%), and all permit measures together captured 12,654 (18.02%). We therefore retain the 14-predictor model containing the selected 12 EMS features and both crash counts, without weather or permit additions. This is the best-performing version so far on validation data under the fixed forest settings; it does not establish that permits have no relationship with response delays or could never improve a different model. The reserved test dates remain excluded from these feature comparisons and are evaluated separately below.
+
+### Compare street-closure predictors
+
+We tested the closure measures after the permit comparisons, using the selected 14-predictor EMS-and-crash model as the baseline. `closures_active_n` counts active permits labeled as street closures, `closures_active_emerg_n` counts the emergency subset, `closures_new_started_n` counts closure work started during the preceding four hours, and `closure_share` is the share of active permits labeled as closures. We compared active-closure measures as a group, recent starts, and all four measures together. We also tested each measure alone and ablated each measure from the four-feature model. All comparisons used the same training data, validation dates, random forest settings, and five-district capture criterion. The reserved test dates were not used.
+
+```{r}
+closure_path <- file.path(
+  processed_directory, "external",
+  "ems_2024_2025_weather_crashes_permits_closures_4h.csv"
+)
+if (!file.exists(closure_path)) {
+  stop("Closure CSV not found at: ", closure_path,
+    ". Place the file in EMS/processed/external and rerun this section.")
+}
+closure_keys <- c("district_code", "window_start_utc")
+closure_fields <- c("closures_active_n", "closures_active_emerg_n",
+  "closures_new_started_n", "closure_share")
+closure_features <- fread(closure_path,
+  select = c(closure_keys, closure_fields),
+  colClasses = list(character = closure_keys))
+stopifnot(!anyDuplicated(closure_features, by = closure_keys),
+  !anyNA(closure_features[, ..closure_fields]),
+  all(vapply(closure_features[, ..closure_fields],
+    function(x) all(is.finite(x) & x >= 0), logical(1))),
+  all(closure_features$closure_share <= 1),
+  all(closure_features$closures_active_emerg_n <= closure_features$closures_active_n))
+
+join_closures <- function(dataset) {
+  result <- copy(dataset)
+  result[, closure_join_order := seq_len(.N)]
+  result[, window_start_utc := format(window_start, "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")]
+  joined <- merge(result, closure_features, by = closure_keys, all.x = TRUE, sort = FALSE)
+  stopifnot(nrow(joined) == nrow(dataset), !anyDuplicated(joined, by = closure_keys),
+    !anyNA(joined[, ..closure_fields]))
+  setorder(joined, closure_join_order)
+  joined[, closure_join_order := NULL]
+  joined
+}
+training_closures <- join_closures(training_permits)
+validation_closures <- join_closures(validation_permits)
+stopifnot(nrow(training_closures) == 59L * 366L * 6L,
+  nrow(validation_closures) == 59L * 180L * 6L,
+  all(as.integer(format(validation_closures$local_date, "%d")) <= 15L),
+  nrow(merge(validation_closures[, .(district_code, window_start)], reserved_test_keys,
+    by = c("district_code", "window_start"))) == 0L)
+
+active_closure_fields <- c("closures_active_n", "closures_active_emerg_n", "closure_share")
+all_closure_fields <- c(active_closure_fields, "closures_new_started_n")
+closure_variants <- list(
+  "Add active-closure group" = active_closure_fields,
+  "Add recently started closures" = "closures_new_started_n",
+  "Add all closure predictors" = all_closure_fields,
+  "Add closures_active_n only" = "closures_active_n",
+  "Add closures_active_emerg_n only" = "closures_active_emerg_n",
+  "Add closure_share only" = "closure_share",
+  "All closures except closures_active_n" = setdiff(all_closure_fields, "closures_active_n"),
+  "All closures except closures_active_emerg_n" = setdiff(all_closure_fields, "closures_active_emerg_n"),
+  "All closures except closures_new_started_n" = setdiff(all_closure_fields, "closures_new_started_n"),
+  "All closures except closure_share" = setdiff(all_closure_fields, "closure_share")
+)
+closure_baseline_label <- "Baseline: EMS + both crash counts"
+closure_baseline_predictions <- copy(crash_predictions[
+  method == "EMS forest + both crash counts",
+  .(district_code, local_date, window_start, actual_count, predicted_count)
+])
+closure_baseline_predictions[, method := closure_baseline_label]
+closure_added_predictions <- rbindlist(lapply(names(closure_variants), function(label) {
+  message("Closure comparison: ", label)
+  formula <- reformulate(c(permit_baseline_predictors, closure_variants[[label]]),
+    response = "responses_over_10_minutes")
+  fit <- ranger(formula, data = as.data.frame(training_closures),
+    num.trees = 300, mtry = 3, min.node.size = 20, max.depth = 15,
+    respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+  predicted <- as.numeric(predict(fit, data = as.data.frame(validation_closures))$predictions)
+  stopifnot(length(predicted) == nrow(validation_closures),
+    all(is.finite(predicted)), all(predicted >= 0))
+  validation_closures[, .(district_code, local_date, window_start,
+    actual_count = responses_over_10_minutes, predicted_count = predicted, method = label)]
+}))
+closure_predictions <- rbindlist(
+  list(closure_baseline_predictions, closure_added_predictions), use.names = TRUE)
+closure_capture_by_window <- closure_predictions[, {
+  stopifnot(.N == 59L, uniqueN(district_code) == 59L)
+  selected <- head(order(-predicted_count, district_code), 5L)
+  .(captured_delays = sum(actual_count[selected]), total_delays = sum(actual_count))
+}, by = .(method, local_date, window_start)]
+closure_capture_summary <- closure_capture_by_window[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  validation_days = uniqueN(local_date), windows = .N
+), by = method]
+closure_capture_summary[, percent_captured := round(100 * captured_delays / total_delays, 2)]
+closure_capture_summary[, method := factor(method,
+  levels = c(closure_baseline_label, names(closure_variants)))]
+setorder(closure_capture_summary, method)
+closure_capture_summary[, method := as.character(method)]
+closure_baseline_capture <- closure_capture_summary[
+  method == closure_baseline_label, captured_delays]
+closure_full_capture <- closure_capture_summary[
+  method == "Add all closure predictors", captured_delays]
+closure_capture_summary[, `:=`(
+  change_vs_baseline = captured_delays - closure_baseline_capture,
+  change_vs_all_closures = captured_delays - closure_full_capture
+)]
+
+closure_monthly_capture <- closure_capture_by_window[, .(
+  captured_delays = sum(captured_delays)
+), by = .(method, month = format(local_date, "%Y-%m"))]
+closure_baseline_months <- closure_monthly_capture[
+  method == closure_baseline_label, .(month, baseline_capture = captured_delays)]
+closure_monthly_capture <- merge(closure_monthly_capture, closure_baseline_months, by = "month")
+closure_monthly_capture[, below_baseline := captured_delays < baseline_capture]
+closure_months_below <- closure_monthly_capture[, .(
+  months_below_baseline = sum(below_baseline)
+), by = method]
+closure_capture_summary <- merge(closure_capture_summary, closure_months_below,
+  by = "method", all.x = TRUE, sort = FALSE)
+
+closure_addition_methods <- c(closure_baseline_label,
+  "Add active-closure group", "Add recently started closures", "Add all closure predictors",
+  "Add closures_active_n only", "Add closures_active_emerg_n only", "Add closure_share only")
+closure_addition_table <- closure_capture_summary[method %in% closure_addition_methods, .(
+  `Predictor set` = method,
+  `Delays captured` = captured_delays,
+  `Percent captured` = percent_captured,
+  `Change versus baseline` = change_vs_baseline,
+  `Validation months below baseline` = months_below_baseline
+)]
+closure_ablation_table <- closure_capture_summary[method %in% names(closure_variants)[7:10], .(
+  `Ablation from four-feature model` = method,
+  `Delays captured` = captured_delays,
+  `Change versus four-feature model` = change_vs_all_closures,
+  `Change versus baseline` = change_vs_baseline
+)]
+stopifnot(uniqueN(closure_capture_summary$total_delays) == 1L,
+  closure_baseline_capture == crash_capture_summary[
+    method == "EMS forest + both crash counts", captured_delays],
+  closure_baseline_capture == 12916L,
+  closure_capture_summary[method == "Add all closure predictors", captured_delays] == 12633L,
+  closure_months_below[method == "Add all closure predictors", months_below_baseline] == 10L)
+closure_addition_table
+closure_ablation_table
+```
+
+None of the closure additions improved validation capture over the 14-predictor baseline, which captured 12,916 delays (18.40%). The active-closure group captured 12,753 delays (−163), recently started closures alone captured 12,778 (−138), and all four closure predictors together captured 12,633 (−283). Tested individually, the active closure count performed best, but still captured 24 fewer delays than the baseline. The four-feature model captured fewer delays than the baseline in 10 of 12 validation months. Removing any one closure measure improved on the four-feature model by 61 to 145 delays, but every ablated model remained below the baseline. We therefore did not retain closure predictors. These comparisons use validation data only.
+
+## 12. Validation performance and switching rule
+
+On the validation dates, we compared three approaches for selecting five community districts: the fixed 2024 top five, historical averages by weekday and time slot, and the random forest. The fixed approach selected the five districts with the highest total number of delayed responses in 2024. For the historical-average method, each district’s predicted count was its 2024 average for the matching weekday and four-hour time slot. For each four-hour window, each method selected five districts, and we measured capture by summing the observed delayed responses to life-threatening EMS calls in those districts across all validation windows. The fixed approach used the same five districts in every window.
+
+```{r}
+threshold_training_totals <- training[, .(
+  delays_2024 = sum(responses_over_10_minutes)
+), by = district_code]
+setorderv(threshold_training_totals, c("delays_2024", "district_code"), c(-1L, 1L))
+threshold_fixed_districts <- head(threshold_training_totals$district_code, 5L)
+stopifnot(length(threshold_fixed_districts) == 5L)
+fixed_districts <- threshold_fixed_districts
+fixed_training_delays <- training_crashes[
+  district_code %in% fixed_districts,
+  .(fixed_delays = sum(responses_over_10_minutes)), by = window_start
+]
+stopifnot(nrow(fixed_training_delays) == 366L * 6L)
+fixed_mean_delays_per_window <- mean(fixed_training_delays$fixed_delays)
+
+threshold_forest_predictions <- crash_predictions[method == "EMS forest + both crash counts",
+  .(district_code, local_date, window_start, actual_count, predicted_count)]
+threshold_forest_predictions[, method := "Random forest"]
+threshold_historical_predictions <- validation_predictions[method == "Historical average",
+  .(district_code, local_date, window_start, actual_count, predicted_count, method)]
+threshold_predictions <- rbindlist(
+  list(threshold_forest_predictions, threshold_historical_predictions), use.names = TRUE)
+stopifnot(
+  all(as.integer(format(threshold_predictions$local_date, "%d")) <= 15L),
+  !anyDuplicated(threshold_predictions, by = c("method", "district_code", "window_start")),
+  all(is.finite(threshold_predictions$predicted_count)),
+  nrow(merge(unique(threshold_predictions[, .(district_code, window_start)]), reserved_test_keys,
+    by = c("district_code", "window_start"))) == 0L
+)
+
+threshold_windows <- threshold_predictions[, {
+  stopifnot(.N == 59L, uniqueN(district_code) == 59L)
+  selected <- rep(FALSE, .N)
+  selected[head(order(-predicted_count, district_code), 5L)] <- TRUE
+  fixed <- district_code %in% threshold_fixed_districts
+  stopifnot(sum(fixed) == 5L)
+  gain <- sum(predicted_count[selected]) - fixed_mean_delays_per_window
+  .(
+    selections_differ = any(selected != fixed),
+    predicted_gain = gain,
+    model_capture = sum(actual_count[selected]),
+    fixed_capture = sum(actual_count[fixed]),
+    total_delays = sum(actual_count)
+  )
+}, by = .(method, local_date, window_start)]
+threshold_coverage <- threshold_windows[, .(days = uniqueN(local_date), windows = .N), by = method]
+stopifnot(all(threshold_coverage$days == 180L),
+  all(threshold_coverage$windows == 180L * 6L))
+
+validation_baseline_summary <- threshold_windows[, .(
+  captured_delays = sum(model_capture), total_delays = sum(total_delays)
+), by = method]
+fixed_validation_by_window <- unique(threshold_windows[, .(
+  local_date, window_start, fixed_capture, total_delays
+)])
+fixed_validation_summary <- fixed_validation_by_window[, .(
+  method = "Fixed top five from 2024",
+  captured_delays = sum(fixed_capture), total_delays = sum(total_delays)
+)]
+validation_baseline_summary <- rbindlist(
+  list(fixed_validation_summary, validation_baseline_summary), use.names = TRUE)
+validation_baseline_summary[, percent_captured := round(
+  100 * captured_delays / total_delays, 2)]
+validation_method_order <- c("Fixed top five from 2024", "Historical average", "Random forest")
+validation_baseline_summary[, method := factor(method, levels = validation_method_order)]
+setorder(validation_baseline_summary, method)
+validation_baseline_summary[, method := as.character(method)]
+```
+
+On the validation dates, the random forest captured 12,916 delays, compared with 12,798 for historical averages and 12,773 for the fixed 2024 top five districts. The random forest captured 143 more delays than the fixed 2024 top five districts and 118 more than historical averages across the 180 validation days.
+
+```{r}
+validation_paper_order <- c(
+  "Fixed top five from 2024", "Random forest", "Historical average"
+)
+validation_paper_summary <- validation_baseline_summary[
+  match(validation_paper_order, method)
+]
+validation_paper_summary[, percent_captured := round(
+  100 * captured_delays / total_delays, 2)]
+validation_fixed_capture <- validation_paper_summary[
+  method == "Fixed top five from 2024", captured_delays]
+validation_paper_summary[, difference := captured_delays - validation_fixed_capture]
+validation_paper_labels <- c(
+  "Fixed top five (2024)",
+  "Random forest",
+  "Historical averages by weekday and time slot"
+)
+validation_paper_table <- data.table(
+  selection_rule = validation_paper_labels,
+  delays_captured = validation_paper_summary$captured_delays,
+  percent_captured = sprintf("%.2f%%", validation_paper_summary$percent_captured),
+  difference = validation_paper_summary$difference
+)
+validation_paper_table[, difference_label := ifelse(difference == 0L, "0",
+  sprintf("%+d", difference))]
+
+output_directory <- file.path(project_directory, "EMS", "outputs")
+dir.create(output_directory, recursive = TRUE, showWarnings = FALSE)
+validation_image_path <- file.path(output_directory, "validation-period-performance.png")
+
+ragg::agg_png(validation_image_path, width = 12, height = 5.4, units = "in",
+  res = 300, background = "white")
+grid::grid.newpage()
+grid::grid.text(
+  "Validation-period performance of methods for selecting five NYC community districts",
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.94, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 17, fontface = "bold", col = "#17212B"))
+grid::grid.text(
+  "Delayed responses (>10 minutes) to life-threatening EMS calls in selected districts per four-hour window",
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.865, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 10, col = "#344054"))
+grid::grid.text(
+  paste0("Validation dates: first 15 days of each month in 2025 (180 days; ",
+    format(unique(validation_paper_summary$total_delays), big.mark = ","),
+    " eligible delays)"),
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.82, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 10, col = "#344054"))
+
+x_validation <- c(0.035, 0.70, 0.83, 0.965)
+grid::grid.text("District-selection rule", x = grid::unit(x_validation[1], "npc"),
+  y = grid::unit(0.75, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 11, fontface = "bold", col = "#17212B"))
+grid::grid.text("Delays\ncaptured", x = grid::unit(x_validation[2], "npc"),
+  y = grid::unit(0.755, "npc"), just = "right",
+  gp = grid::gpar(fontsize = 11, fontface = "bold", col = "#17212B"))
+grid::grid.text("Delays captured\n(%)", x = grid::unit(x_validation[3], "npc"),
+  y = grid::unit(0.755, "npc"), just = "right",
+  gp = grid::gpar(fontsize = 11, fontface = "bold", col = "#17212B"))
+grid::grid.text("Difference from\nfixed 2024 top five",
+  x = grid::unit(x_validation[4], "npc"), y = grid::unit(0.755, "npc"),
+  just = "right", gp = grid::gpar(fontsize = 11, fontface = "bold", col = "#17212B"))
+grid::grid.lines(x = grid::unit(x_validation[c(1, 4)], "npc"),
+  y = grid::unit(c(0.69, 0.69), "npc"), gp = grid::gpar(col = "#667085", lwd = 1.2))
+
+validation_row_y <- 0.625 - 0.075 * (seq_len(nrow(validation_paper_table)) - 1L)
+for (i in seq_len(nrow(validation_paper_table))) {
+  grid::grid.text(validation_paper_table$selection_rule[i],
+    x = grid::unit(x_validation[1], "npc"), y = grid::unit(validation_row_y[i], "npc"),
+    just = "left", gp = grid::gpar(fontsize = 11.5, col = "#17212B"))
+  grid::grid.text(format(validation_paper_table$delays_captured[i], big.mark = ","),
+    x = grid::unit(x_validation[2], "npc"), y = grid::unit(validation_row_y[i], "npc"),
+    just = "right", gp = grid::gpar(fontsize = 11.5, col = "#17212B"))
+  grid::grid.text(validation_paper_table$percent_captured[i],
+    x = grid::unit(x_validation[3], "npc"), y = grid::unit(validation_row_y[i], "npc"),
+    just = "right", gp = grid::gpar(fontsize = 11.5, col = "#17212B"))
+  grid::grid.text(validation_paper_table$difference_label[i],
+    x = grid::unit(x_validation[4], "npc"), y = grid::unit(validation_row_y[i], "npc"),
+    just = "right", gp = grid::gpar(fontsize = 11.5, col = "#17212B"))
+  grid::grid.lines(x = grid::unit(x_validation[c(1, 4)], "npc"),
+    y = grid::unit(rep(validation_row_y[i] - 0.035, 2L), "npc"),
+    gp = grid::gpar(col = "#D0D5DD", lwd = 0.6))
+}
+
+grid::grid.text(
+  "Note. Fixed top five uses 2024 totals. Historical averages use each district's 2024 mean for the matching weekday and four-hour slot.",
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.205, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 8.5, col = "#344054"))
+grDevices::dev.off()
+cat("Validation baseline table image saved to:", validation_image_path, "\n")
+```
+
+
+### Apply the predicted-gain switching rule on validation dates
+
+Because the validation gains over the fixed 2024 top five districts were modest, we investigated whether model-based rankings might be useful in some four-hour windows but not others. The fixed 2024 top five districts averaged 10.36 observed delays per four-hour window in 2024. For each method and window, we subtracted 10.36 from the predicted delay count for its five highest-ranked districts. The resulting difference represents the predicted gain in captured delays. We tested multiple minimum-gain thresholds for random forest and historical averages. We switched to a method’s predicted top five only when its predicted gain met the threshold, and otherwise retained the fixed 2024 top five districts. We selected each method’s threshold based on validation performance and applied those thresholds unchanged to the reserved test dates. We tested random-forest thresholds from 0.25 to 1 and historical-average thresholds from 1.25 to 4, in 0.25-delay increments. Historical-average thresholds up to 1 had produced identical switching decisions.
+
+```{r}
+switch_thresholds_by_method <- list(
+  "Random forest" = c(0.25, 0.5, 0.75, 1),
+  "Historical average" = c(1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3,
+    3.25, 3.5, 3.75, 4)
+)
+threshold_alignment <- threshold_windows[, .(
+  rows = .N, fixed_versions = uniqueN(fixed_capture), outcome_versions = uniqueN(total_delays)
+), by = window_start]
+stopifnot(all(threshold_alignment$rows == 2L),
+  all(threshold_alignment$fixed_versions == 1L),
+  all(threshold_alignment$outcome_versions == 1L))
+
+threshold_capture_summary <- rbindlist(lapply(names(switch_thresholds_by_method), function(label) {
+  rows <- copy(threshold_windows[method == label])
+  rbindlist(lapply(switch_thresholds_by_method[[label]], function(minimum_gain) {
+    rows[, switch := selections_differ & predicted_gain >= minimum_gain - 1e-12]
+    rows[, selected_capture := fifelse(switch, model_capture, fixed_capture)]
+    rows[, .(
+      method = label,
+      minimum_gain = minimum_gain,
+      switched_windows = sum(switch),
+      captured_delays = sum(selected_capture),
+      fixed_capture = sum(fixed_capture),
+      total_delays = sum(total_delays)
+    )]
+  }))
+}))
+stopifnot(uniqueN(threshold_capture_summary$total_delays) == 1L,
+  uniqueN(threshold_capture_summary$fixed_capture) == 1L)
+threshold_capture_summary[, method_order := match(
+  method, c("Random forest", "Historical average"))]
+setorder(threshold_capture_summary, method_order, minimum_gain)
+best_thresholds <- threshold_capture_summary[,
+  .SD[order(-captured_delays, -minimum_gain)][1L], by = method]
+best_thresholds
+```
+
+At the validation-selected thresholds of 0.25 for random forest and 3.5 for historical averages, the methods captured 12,970 and 13,001 delays, respectively. That was 197 and 228 more than the fixed 2024 top five districts captured on validation. Historical averages tied for their highest capture across thresholds from 2.25 through 3.5, so we carried forward the highest tied threshold, 3.5.
+
+## 13. Final evaluation on reserved test dates
+
+We applied the frozen 14-predictor random forest, historical averages by weekday and time slot, and the validation-selected thresholds to the reserved test dates (days 16 through month-end in each month of 2025). We also report the fixed 2024 top five districts and the actual top five as a hindsight reference. No test outcomes were used to adjust predictors, thresholds, or model settings.
+
+### Fit the frozen forest and prepare test observations
+
+```{r}
+frozen_predictors <- c(
+  "district", "weekday_category", "slot", "recent_calls_4h",
+  "recent_median_response_minutes", "no_recent_completed_responses",
+  "neighboring_calls_4h", "no_geographic_neighbors",
+  "neighboring_median_response_minutes", "no_neighboring_completed_responses",
+  "recent_high_priority_delays_4h", "neighboring_high_priority_delays_4h",
+  "crashes_n", "crashes_injury_n"
+)
+stopifnot(length(frozen_predictors) == 14L,
+  all(training_crashes$year == 2024L),
+  !anyNA(training_crashes[, ..frozen_predictors]))
+frozen_formula <- reformulate(frozen_predictors, response = "responses_over_10_minutes")
+final_forest_fit <- ranger(frozen_formula, data = as.data.frame(training_crashes),
+  num.trees = 300, mtry = 3, min.node.size = 20, max.depth = 15,
+  respect.unordered.factors = "order", num.threads = 2, seed = 2029L)
+
+test_data <- as.data.table(readRDS(file.path(processed_directory, "ems_2024_2025_model_data.rds")))
+test_data <- test_data[year == 2025L & as.integer(format(local_date, "%d")) >= 16L]
+stopifnot(nrow(test_data) == 59L * 185L * 6L, uniqueN(test_data$local_date) == 185L,
+  all(test_data$window_hours == 4L),
+  !anyDuplicated(test_data, by = c("district_code", "window_start")),
+  nrow(merge(test_data[, .(district_code, window_start)],
+    validation[, .(district_code, window_start)], by = c("district_code", "window_start"))) == 0L)
+test_data[, `:=`(
+  district = factor(district_code, levels = levels(training_crashes$district)),
+  weekday_category = factor(weekday, levels = levels(training_crashes$weekday_category)),
+  slot = factor(window_start_hour, levels = levels(training_crashes$slot))
+)]
+for (field in median_fields) {
+  replacement <- imputation_values[predictor == field, training_median]
+  stopifnot(length(replacement) == 1L, is.finite(replacement))
+  set(test_data, which(is.na(test_data[[field]])), field, replacement)
+}
+test_data <- join_crashes(test_data)
+stopifnot(!anyNA(test_data[, ..frozen_predictors]))
+
+final_test_means <- training_crashes[, .(
+  historical_prediction = mean(responses_over_10_minutes)
+), by = .(district_code, weekday, window_start_hour)]
+test_data <- merge(test_data, final_test_means,
+  by = c("district_code", "weekday", "window_start_hour"), all.x = TRUE)
+stopifnot(!anyNA(test_data$historical_prediction))
+test_data[, forest_prediction := as.numeric(predict(final_forest_fit,
+  data = as.data.frame(test_data))$predictions)]
+stopifnot(all(is.finite(test_data$forest_prediction)), all(test_data$forest_prediction >= 0))
+```
+
+### Compare all methods on the reserved test dates
+
+```{r}
+fixed_training_totals <- training_crashes[, .(
+  delays_2024 = sum(responses_over_10_minutes)
+), by = district_code]
+setorderv(fixed_training_totals, c("delays_2024", "district_code"), c(-1L, 1L))
+fixed_districts <- head(fixed_training_totals$district_code, 5L)
+stopifnot(length(fixed_districts) == 5L, !anyDuplicated(fixed_districts))
+
+test_method_predictions <- rbindlist(lapply(c("Random forest", "Historical average"), function(label) {
+  field <- if (label == "Random forest") "forest_prediction" else "historical_prediction"
+  test_data[, .(district_code, local_date, window_start,
+    actual_count = responses_over_10_minutes, method = label, predicted_count = get(field))]
+}))
+test_switch_windows <- test_method_predictions[, {
+  stopifnot(.N == 59L, uniqueN(district_code) == 59L)
+  selected <- rep(FALSE, .N)
+  selected[head(order(-predicted_count, district_code), 5L)] <- TRUE
+  fixed <- district_code %in% fixed_districts
+  predicted_gain <- sum(predicted_count[selected]) - fixed_mean_delays_per_window
+  threshold <- if (method == "Random forest") {
+    best_thresholds[method == "Random forest", minimum_gain]
+  } else {
+    best_thresholds[method == "Historical average", minimum_gain]
+  }
+  switch_to_model <- any(selected != fixed) && predicted_gain >= threshold - 1e-12
+  applied_selection <- if (switch_to_model) selected else fixed
+  .(
+    unrestricted_capture = sum(actual_count[selected]),
+    threshold_capture = sum(actual_count[applied_selection]),
+    switched = switch_to_model,
+    fixed_capture = sum(actual_count[fixed]),
+    total_delays = sum(actual_count)
+  )
+}, by = .(method, local_date, window_start)]
+
+fixed_test_windows <- unique(test_switch_windows[, .(
+  local_date, window_start, captured_delays = fixed_capture, total_delays
+)])
+fixed_test_windows[, method := "Fixed top five from 2024"]
+unrestricted_test_windows <- test_switch_windows[, .(
+  local_date, window_start, captured_delays = unrestricted_capture, total_delays,
+  method = method
+)]
+thresholded_test_windows <- copy(test_switch_windows)
+thresholded_test_windows[, captured_delays := threshold_capture]
+thresholded_test_windows[, method := fifelse(method == "Random forest",
+  "Random forest with validation threshold",
+  "Historical average with validation threshold")]
+thresholded_test_windows <- thresholded_test_windows[, .(
+  local_date, window_start, captured_delays, total_delays, method
+)]
+hindsight_test_windows <- test_data[, {
+  selected <- head(order(-responses_over_10_minutes, district_code), 5L)
+  .(captured_delays = sum(responses_over_10_minutes[selected]),
+    total_delays = sum(responses_over_10_minutes))
+}, by = .(local_date, window_start)]
+hindsight_test_windows[, method := "Actual top five (hindsight)"]
+
+final_test_capture <- rbindlist(list(
+  fixed_test_windows, unrestricted_test_windows,
+  thresholded_test_windows, hindsight_test_windows
+), use.names = TRUE)
+final_test_summary <- final_test_capture[, .(
+  captured_delays = sum(captured_delays), total_delays = sum(total_delays),
+  test_days = uniqueN(local_date), windows = .N
+), by = method]
+stopifnot(all(final_test_summary$test_days == 185L),
+  all(final_test_summary$windows == 185L * 6L),
+  uniqueN(final_test_summary$total_delays) == 1L)
+final_method_order <- c(
+  "Fixed top five from 2024", "Historical average", "Random forest",
+  "Historical average with validation threshold",
+  "Random forest with validation threshold", "Actual top five (hindsight)"
+)
+final_test_summary[, method := factor(method, levels = final_method_order)]
+setorder(final_test_summary, method)
+final_test_summary[, method := as.character(method)]
+final_test_table <- final_test_summary[, .(
+  Method = method, `Delays captured` = captured_delays,
+  `Percent captured` = round(100 * captured_delays / total_delays, 2)
+)]
+cat("Final test: 185 reserved days;", unique(final_test_summary$total_delays),
+  "eligible high-priority delays across 1,110 four-hour windows.\n")
+final_test_table
+```
+
+The thresholded random forest and historical-average rule captured 13,179 and 13,267 test delays, or 70 and 158 more than the fixed 2024 top five districts, which captured 13,109. These gains were modest. The unthresholded random forest and historical averages captured 13,010 and 13,012 delays, 99 and 97 fewer than the fixed 2024 top five districts.
+
+### Validation threshold sweep and selected test results
+
+The table below reports validation capture for every tested cutoff. Test results are shown only for the cutoff selected for each method on validation; other cutoffs were not evaluated on the reserved test data.
+
+```{r}
+test_threshold_winners <- test_switch_windows[, .(
+  test_windows_switched = sum(switched),
+  test_captured_delays = sum(threshold_capture),
+  test_fixed_capture = sum(fixed_capture),
+  test_total_delays = sum(total_delays)
+), by = method]
+test_threshold_winners <- merge(test_threshold_winners,
+  best_thresholds[, .(method, minimum_gain)], by = "method", all.x = TRUE)
+
+threshold_sensitivity_results <- merge(
+  threshold_capture_summary[, .(
+    method, minimum_gain, validation_windows_switched = switched_windows,
+    validation_captured_delays = captured_delays,
+    validation_fixed_capture = fixed_capture,
+    validation_total_delays = total_delays
+  )],
+  test_threshold_winners[, .(
+    method, minimum_gain, test_windows_switched, test_captured_delays,
+    test_fixed_capture, test_total_delays
+  )],
+  by = c("method", "minimum_gain"), all.x = TRUE
+)
+setorder(threshold_sensitivity_results, method, minimum_gain)
+threshold_sensitivity_table <- threshold_sensitivity_results[, .(
+  Method = method,
+  `Minimum predicted gain` = minimum_gain,
+  `Validation windows switched` = validation_windows_switched,
+  `Validation delays captured` = validation_captured_delays,
+  `Change vs. fixed 2024 top five districts (validation)` = validation_captured_delays - validation_fixed_capture,
+  `Test windows switched` = fifelse(is.na(test_windows_switched), "—",
+    as.character(test_windows_switched)),
+  `Test delays captured` = fifelse(is.na(test_captured_delays), "—",
+    as.character(test_captured_delays)),
+  `Change vs. fixed 2024 top five districts (test)` = fifelse(is.na(test_captured_delays), "—",
+    as.character(test_captured_delays - test_fixed_capture))
+)]
+threshold_sensitivity_table
+```
+
+### Export the paper table as a PNG
+
+The following chunk creates a high-resolution image of the test-results table, including its title and notes. It saves the image in an `outputs` subfolder alongside this QMD.
+
+```{r}
+paper_method_order <- c(
+  "Fixed top five from 2024",
+  "Random forest",
+  "Historical average",
+  "Random forest with validation threshold",
+  "Historical average with validation threshold",
+  "Actual top five (hindsight)"
+)
+paper_method_labels <- c(
+  "Fixed top five (2024)",
+  "Random forest",
+  "Historical averages by weekday and time slot",
+  sprintf("Random forest when predicted gain is at least %s",
+    format(best_thresholds[method == "Random forest", minimum_gain], trim = TRUE)),
+  sprintf("Historical averages when predicted gain is at least %s",
+    format(best_thresholds[method == "Historical average", minimum_gain], trim = TRUE)),
+  "Actual top five (hindsight)"
+)
+paper_rows <- final_test_summary[match(paper_method_order, method)]
+stopifnot(nrow(paper_rows) == length(paper_method_order), !anyNA(paper_rows$method))
+fixed_capture <- paper_rows[method == "Fixed top five from 2024", captured_delays]
+paper_table <- data.table(
+  selection_rule = paper_method_labels,
+  delays_captured = paper_rows$captured_delays,
+  percent_captured = sprintf("%.2f%%", 100 * paper_rows$captured_delays / paper_rows$total_delays),
+  difference = paper_rows$captured_delays - fixed_capture
+)
+paper_table[, difference_label := ifelse(difference == 0L, "0",
+  sprintf("%+d", difference))]
+
+output_directory <- file.path(project_directory, "EMS", "outputs")
+dir.create(output_directory, recursive = TRUE, showWarnings = FALSE)
+table_image_path <- file.path(output_directory, "test-period-performance.png")
+
+ragg::agg_png(table_image_path, width = 12, height = 6.4, units = "in",
+  res = 300, background = "white")
+grid::grid.newpage()
+
+# Title and context
+grid::grid.text(
+  "Test-period performance of methods for selecting five NYC community districts",
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.94, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 17, fontface = "bold", col = "#17212B"))
+grid::grid.text(
+  "Delayed responses (>10 minutes) to life-threatening EMS calls captured in the selected five districts per four-hour window",
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.865, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 10.5, col = "#344054")
+)
+grid::grid.text(
+  paste0("Reserved 2025 test dates: days 16 through month-end in each month (185 days; ",
+    format(unique(paper_rows$total_delays), big.mark = ","), " eligible delays)"),
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.82, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 10.5, col = "#344054")
+)
+
+# Column headings and table rules
+x_rule <- c(0.035, 0.70, 0.83, 0.965)
+grid::grid.text("District-selection rule", x = grid::unit(x_rule[1], "npc"),
+  y = grid::unit(0.755, "npc"), just = "left",
+  gp = grid::gpar(fontsize = 10.5, fontface = "bold", col = "#17212B"))
+grid::grid.text("Delays\ncaptured", x = grid::unit(x_rule[2], "npc"),
+  y = grid::unit(0.76, "npc"), just = "right",
+  gp = grid::gpar(fontsize = 10.5, fontface = "bold", col = "#17212B"))
+grid::grid.text("Delays captured\n(%)", x = grid::unit(x_rule[3], "npc"),
+  y = grid::unit(0.76, "npc"), just = "right",
+  gp = grid::gpar(fontsize = 10.5, fontface = "bold", col = "#17212B"))
+grid::grid.text("Difference from\nfixed 2024 top five", x = grid::unit(x_rule[4], "npc"),
+  y = grid::unit(0.76, "npc"), just = "right",
+  gp = grid::gpar(fontsize = 10.5, fontface = "bold", col = "#17212B"))
+grid::grid.lines(x = grid::unit(x_rule[c(1, 4)], "npc"),
+  y = grid::unit(c(0.705, 0.705), "npc"), gp = grid::gpar(col = "#667085", lwd = 1.2))
+
+row_y <- seq(0.665, 0.365, length.out = nrow(paper_table))
+for (i in seq_len(nrow(paper_table))) {
+  if (i %% 2L == 0L) {
+    grid::grid.rect(x = grid::unit(0.5, "npc"), y = grid::unit(row_y[i], "npc"),
+      width = grid::unit(0.93, "npc"), height = grid::unit(0.052, "npc"),
+      gp = grid::gpar(fill = "#F4F6F8", col = NA))
+  }
+  grid::grid.text(paper_table$selection_rule[i],
+    x = grid::unit(x_rule[1], "npc"), y = grid::unit(row_y[i], "npc"),
+    just = "left", gp = grid::gpar(fontsize = 11, col = "#17212B"))
+  grid::grid.text(format(paper_table$delays_captured[i], big.mark = ","),
+    x = grid::unit(x_rule[2], "npc"), y = grid::unit(row_y[i], "npc"),
+    just = "right", gp = grid::gpar(fontsize = 11, col = "#17212B"))
+  grid::grid.text(paper_table$percent_captured[i],
+    x = grid::unit(x_rule[3], "npc"), y = grid::unit(row_y[i], "npc"),
+    just = "right", gp = grid::gpar(fontsize = 11, col = "#17212B"))
+  grid::grid.text(paper_table$difference_label[i],
+    x = grid::unit(x_rule[4], "npc"), y = grid::unit(row_y[i], "npc"),
+    just = "right", gp = grid::gpar(fontsize = 11, col = "#17212B"))
+  grid::grid.lines(x = grid::unit(x_rule[c(1, 4)], "npc"),
+    y = grid::unit(c(row_y[i] - 0.03, row_y[i] - 0.03), "npc"),
+    gp = grid::gpar(col = "#D0D5DD", lwd = 0.6))
+}
+
+grid::grid.text(
+  "Note. Predicted gain is each method's predicted delay count for its five highest-ranked districts minus 10.36, the 2024 average observed delay count for the fixed 2024 top five districts per four-hour window. The method's top five is used only when this gain meets the stated threshold; otherwise the fixed 2024 top five districts are retained.",
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.235, "npc"), just = c("left", "top"),
+  gp = grid::gpar(fontsize = 9, col = "#344054"), default.units = "npc"
+)
+grid::grid.text(
+  "Actual top five (hindsight) uses observed test-window delays and is not a prospective forecasting method.",
+  x = grid::unit(0.035, "npc"), y = grid::unit(0.165, "npc"), just = c("left", "top"),
+  gp = grid::gpar(fontsize = 9, col = "#344054"), default.units = "npc"
+)
+grDevices::dev.off()
+cat("Paper table image saved to:", table_image_path, "\n")
+```
+
+The PNG is ready to insert into the paper. Its values are generated from the final test results table above.
