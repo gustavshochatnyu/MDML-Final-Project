@@ -5,6 +5,7 @@ library(sf)
 # Load EMS incident dispatch data
 ems_data <- read_csv("data/EMS_Incident_Dispatch_Data_20261201.csv")
 
+# ACS 2018–2022 five-year estimates (latest supported by councilcount).
 acs_year <- "2022"
 
 vars <- c(
@@ -90,9 +91,42 @@ demographic_data <- demographic_raw |>
       DP03_0056PE)
   )
 
+stopifnot(
+  nrow(demographic_data) > 0,
+  !anyNA(demographic_data$community_district),
+  !anyDuplicated(demographic_data$community_district)
+)
+metrics <- demographic_data |>
+  select(-community_district) |>
+  names()
+stopifnot(every(select(demographic_data, all_of(metrics)), is.numeric))
+
+# Replace invalid ACS estimates with missing values.
+standard_codes <- c(101:112, 201:212, 301:318, 401:414, 501:503)
+demographic_data <- demographic_data |>
+  mutate(
+    across(all_of(metrics), ~ case_when(
+      !is.finite(.x) | .x < 0 ~ NA_real_,
+      TRUE ~ .x
+    )),
+    across(starts_with("pct_"), ~ if_else(.x > 100, NA_real_, .x)),
+    borough = case_when(
+      str_sub(as.character(community_district), 1, 1) == "1" ~ "Manhattan",
+      str_sub(as.character(community_district), 1, 1) == "2" ~ "Bronx",
+      str_sub(as.character(community_district), 1, 1) == "3" ~ "Brooklyn",
+      str_sub(as.character(community_district), 1, 1) == "4" ~ "Queens",
+      str_sub(as.character(community_district), 1, 1) == "5" ~ "Staten Island"
+    ),
+    is_standard_district = community_district %in% standard_codes
+  ) |>
+  relocate(borough, is_standard_district, .after = community_district) |>
+  arrange(community_district)
+
+# Keep a complete district-level demographics table for the delay analysis.
 write_csv(
   demographic_data,
-  "data/community_district_demographics_2022.csv"
+  "data/district_profiles.csv",
+  na = ""
 )
 
 # Ensure community district identifiers have the same data type
@@ -102,7 +136,7 @@ ems_data <- ems_data |>
 # Join demographic characteristics by community district
 ems_enriched <- ems_data |>
   left_join(
-    demographic_data,
+    demographic_data |> select(community_district, all_of(metrics)),
     by = c("COMMUNITYDISTRICT" = "community_district"),
     relationship = "many-to-one",
     na_matches = "never"
@@ -128,5 +162,5 @@ ems_enriched |>
 # Save the enriched dataset
 write_csv(
   ems_enriched,
-  "data/EMS_Incident_Dispatch_Enriched.csv"
+  "data/ems_incident_dispatch_enriched.csv"
 )
